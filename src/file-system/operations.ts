@@ -99,6 +99,7 @@ interface CreateLockTarget {
 }
 
 interface LockAttemptSettings {
+	realpath?: boolean;
 	staleMs: number;
 	retries: number;
 	retryDelayMs: number;
@@ -765,12 +766,16 @@ export class FileSystem {
 	}
 
 	// proper-lockfile 按目标路径登记进程内锁，编辑锁必须以各工作树中的实际任务文件为目标。
-	async withTaskLock<T>(task: Pick<Task, "id" | "filePath">, fn: () => Promise<T>): Promise<T> {
+	async withTaskLock<T>(
+		task: Pick<Task, "id" | "filePath">,
+		fn: () => Promise<T>,
+		purpose: "edit" | "createRollback" = "edit",
+	): Promise<T> {
 		const filePath = task.filePath?.trim();
 		if (!filePath) {
 			throw new Error(`Cannot lock task ${task.id} for editing without its file path.`);
 		}
-		return await this.withEntityFileLock("task", task.id, filePath, fn);
+		return await this.withEntityFileLock("task", task.id, filePath, fn, purpose);
 	}
 
 	/**
@@ -787,6 +792,7 @@ export class FileSystem {
 		entityId: string,
 		filePath: string,
 		fn: () => Promise<T>,
+		purpose: "edit" | "createRollback" = "edit",
 	): Promise<T> {
 		const lockKey = entityId
 			.trim()
@@ -796,7 +802,7 @@ export class FileSystem {
 		return await this.withLockTarget(
 			filePath,
 			join(await this.getBacklogDir(), ".locks", `${scope}-${lockKey || "unknown"}`),
-			{ staleMs: DEFAULT_CREATE_LOCK_STALE_MS, retries: 0, retryDelayMs: 0 },
+			{ staleMs: DEFAULT_CREATE_LOCK_STALE_MS, retries: 0, retryDelayMs: 0, realpath: purpose !== "createRollback" },
 			(error) => this.toTaskLockError(error, entityId),
 			fn,
 		);
@@ -850,7 +856,7 @@ export class FileSystem {
 		try {
 			release = await lockfile.lock(targetPath, {
 				lockfilePath: lockDir,
-				realpath: true,
+				realpath: settings.realpath ?? true,
 				stale: Math.max(settings.staleMs, 2_000),
 				retries: {
 					retries: settings.retries,

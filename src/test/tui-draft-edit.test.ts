@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Core } from "../core/backlog.ts";
 import { isTaskLockError } from "../file-system/operations.ts";
@@ -68,18 +68,15 @@ describe("Core.editTaskInTui draft resolution", () => {
 		core = new Core(testDir, { enableWatchers: true });
 		await initializeTestProject(core, "TUI Draft Edit Test");
 
-		await core.createTask(
-			{
-				id: "task-1",
-				title: "Regular task",
-				status: "To Do",
-				assignee: [],
-				createdDate: "2026-08-24 10:00",
-				labels: [],
-				dependencies: [],
-			},
-			false,
-		);
+		await core.fs.saveTask({
+			id: "task-1",
+			title: "Regular task",
+			status: "To Do",
+			assignee: [],
+			createdDate: "2026-08-24 10:00",
+			labels: [],
+			dependencies: [],
+		});
 	});
 
 	afterEach(async () => {
@@ -265,18 +262,15 @@ process.exit(0);
 	});
 
 	it("opens the drafts-dir file when a task id collides with the draft id", async () => {
-		await core.createTask(
-			{
-				id: "draft-1",
-				title: "Task collision",
-				status: "To Do",
-				assignee: [],
-				createdDate: "2026-08-24 10:00",
-				labels: [],
-				dependencies: [],
-			},
-			false,
-		);
+		await core.fs.saveTask({
+			id: "draft-1",
+			title: "Task collision",
+			status: "To Do",
+			assignee: [],
+			createdDate: "2026-08-24 10:00",
+			labels: [],
+			dependencies: [],
+		});
 		const { task: draftRow } = await core.createTaskFromInput({ title: "Draft collision", status: "Draft" });
 		// The unified view feeds editTaskInTui rows produced by the listing APIs, which carry
 		// the row's own filePath.
@@ -338,7 +332,7 @@ process.exit(0);
 		expect(result.changed).toBe(false);
 	});
 
-	it("reports unreadable for tasks too when an edit leaves broken YAML", async () => {
+	it("正式任务编辑产生损坏的 YAML 时保留恢复副本和原文", async () => {
 		const taskRow = (await core.filesystem.listTasks()).at(0);
 		if (!taskRow?.filePath) throw new Error("expected task row");
 		const before = await Bun.file(taskRow.filePath).text();
@@ -354,15 +348,22 @@ process.exit(0);
 		);
 		await setEditor(`node ${editScript}`);
 
-		const result = await core.editTaskInTui(taskRow.id, screen, taskRow);
-
-		expect(result.reason).toBe("unreadable");
-		expect(result.changed).toBe(false);
-
-		await setEditor("true");
-		const recovered = await core.editTaskInTui(taskRow.id, screen, taskRow);
-		expect(recovered.reason).toBe("unreadable");
-		expect(await Bun.file(taskRow.filePath).text()).not.toBe(before);
+		const failure = await core.editTaskInTui(taskRow.id, screen, taskRow).catch((error: unknown) => error);
+		if (!(failure instanceof Error)) throw new Error("损坏的 YAML 未被拒绝");
+		const recovery = failure.message.match(/^恢复副本：([^\n]+)/)?.[1];
+		if (!recovery) throw failure;
+		try {
+			expect(failure.cause).toMatchObject({ name: "YAMLException" });
+			expect(await Bun.file(recovery).text()).toBe("---\nid: [oops\ntitle: Broken\n---\nbroken yaml");
+			expect(await Bun.file(taskRow.filePath).text()).toBe(before);
+			await setEditor("true");
+			const recovered = await core.editTaskInTui(taskRow.id, screen, taskRow);
+			expect(recovered.reason).toBeUndefined();
+			expect(recovered.changed).toBe(false);
+			expect(await Bun.file(taskRow.filePath).text()).toBe(before);
+		} finally {
+			await unlink(recovery);
+		}
 	});
 
 	it("fails closed when the selected row shares a numeric id with another draft", async () => {
