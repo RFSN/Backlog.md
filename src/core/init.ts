@@ -68,7 +68,6 @@ export interface InitializeProjectOptions {
 		definitionOfDone?: string[];
 		defaultPort?: number;
 		autoOpenBrowser?: boolean;
-		/** Custom task prefix (e.g., "JIRA"). Only set during first init, read-only after. */
 		taskPrefix?: string;
 	};
 	/** Existing config for re-initialization */
@@ -116,11 +115,8 @@ export async function initializeProject(
 	} = options;
 
 	const isReInitialization = !!existingConfig;
-	// An explicitly requested prefix is always validated; existing prefixes are preserved below untouched.
-	const taskPrefixError = getTaskPrefixError(advancedConfig.taskPrefix ?? "");
-	if (taskPrefixError) {
-		throw new Error(taskPrefixError);
-	}
+	const prefixError = getTaskPrefixError(advancedConfig.taskPrefix ?? "");
+	if (prefixError) throw new Error(prefixError);
 	const projectRoot = core.filesystem.rootDir;
 	const effectiveFilesystemOnly = filesystemOnly || existingConfig?.filesystemOnly === true;
 	const normalizedAdvancedConfig = effectiveFilesystemOnly
@@ -158,10 +154,7 @@ export async function initializeProject(
 		defaultPort: normalizedAdvancedConfig.defaultPort ?? existingConfig?.defaultPort ?? d.defaultPort,
 		autoOpenBrowser: normalizedAdvancedConfig.autoOpenBrowser ?? existingConfig?.autoOpenBrowser ?? d.autoOpenBrowser,
 		taskResolutionStrategy: existingConfig?.taskResolutionStrategy || "most_recent",
-		// Preserve existing prefixes on re-init, or use custom prefix if provided during first init
-		prefixes: existingConfig?.prefixes || {
-			task: normalizedAdvancedConfig.taskPrefix || "task",
-		},
+		prefixes: existingConfig?.prefixes ?? { task: normalizedAdvancedConfig.taskPrefix || "task" },
 	};
 	const config: BacklogConfig = {
 		...baseConfig,
@@ -178,9 +171,7 @@ export async function initializeProject(
 			normalizedAdvancedConfig.activeBranchDays ?? existingConfig?.activeBranchDays ?? d.activeBranchDays,
 		defaultPort: normalizedAdvancedConfig.defaultPort ?? existingConfig?.defaultPort ?? d.defaultPort,
 		autoOpenBrowser: normalizedAdvancedConfig.autoOpenBrowser ?? existingConfig?.autoOpenBrowser ?? d.autoOpenBrowser,
-		prefixes: existingConfig?.prefixes || {
-			task: normalizedAdvancedConfig.taskPrefix || "task",
-		},
+		prefixes: baseConfig.prefixes,
 		...(hasDefaultEditorOverride && normalizedAdvancedConfig.defaultEditor
 			? { defaultEditor: normalizedAdvancedConfig.defaultEditor }
 			: {}),

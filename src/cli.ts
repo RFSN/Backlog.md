@@ -111,7 +111,7 @@ import {
 	type McpClientSetupKey,
 	runMcpClientSetupCommand,
 } from "./utils/mcp-client-setup.ts";
-import { resolveMilestoneInputForStorage } from "./utils/milestone-storage.ts";
+import { TaskMilestoneError } from "./utils/milestone-storage.ts";
 import {
 	DRAFT_PREFIX,
 	getTaskPrefixError,
@@ -840,14 +840,6 @@ function validateTaskListFlags(
 	);
 }
 
-async function resolveCliMilestoneInput(core: Core, milestone: string): Promise<string> {
-	const [activeMilestones, archivedMilestones] = await Promise.all([
-		core.filesystem.listMilestones(),
-		core.filesystem.listArchivedMilestones(),
-	]);
-	return resolveMilestoneInputForStorage(milestone, activeMilestones, archivedMilestones);
-}
-
 // Helper function to process multiple AC operations
 /**
  * Processes --ac and --acceptance-criteria options to extract acceptance criteria
@@ -1082,8 +1074,8 @@ addHelpSchema(program.command("init [projectName]"), {
 		{ name: "--backlog-dir", type: "Project-relative path", description: "backlog, .backlog, or custom path" },
 		{
 			name: "--task-prefix",
-			type: "String (letters only; default: task)",
-			description: "Task ID prefix; draft, doc, and decision are reserved",
+			type: "String",
+			description: "历史任务识别前缀，仅读取旧号；draft, doc, and decision are reserved",
 		},
 		{ name: "--no-git", type: "Boolean", description: "Initialize without Git integration" },
 	],
@@ -1104,7 +1096,7 @@ addHelpSchema(program.command("init [projectName]"), {
 	.option("--include-remote <boolean>", "include remote branches when checking (default: true)")
 	.option("--branch-days <number>", "days to consider branch active (default: 30)")
 	.option("--bypass-git-hooks <boolean>", "bypass git hooks when committing (default: false)")
-	.option("--zero-padded-ids <number>", "number of digits for zero-padding IDs (0 to disable)")
+	.option("--zero-padded-ids <number>", "草稿、文档与决策的编号补零位数（0 表示关闭）")
 	.option("--default-editor <editor>", "default editor command")
 	.option("--web-port <number>", "default web UI port (default: 6420)")
 	.option("--auto-open-browser <boolean>", "auto-open browser for web UI (default: true)")
@@ -1115,10 +1107,7 @@ addHelpSchema(program.command("init [projectName]"), {
 	)
 	.option("--backlog-dir <path>", "backlog folder for init: backlog, .backlog, or a custom project-relative path")
 	.option("--config-location <location>", "config location for init: folder or root")
-	.option(
-		"--task-prefix <prefix>",
-		"custom task prefix, letters only (default: task); draft, doc, and decision are reserved",
-	)
+	.option("--task-prefix <prefix>", "历史任务识别前缀，不参与新任务分号")
 	.option("--no-git", "initialize without Git integration")
 	.option("--defaults", "use default values for all prompts")
 	.action(
@@ -1413,26 +1402,11 @@ addHelpSchema(program.command("init [projectName]"), {
 					}
 				}
 
-				// Get task prefix (first-time init only, preserved on re-init)
-				let taskPrefix = options.taskPrefix;
-				if (!taskPrefix && !isNonInteractive && !isReInitialization) {
-					const enteredPrefix = await clack.text({
-						message: "Task prefix (default: task):",
-						// The prompt trims what it accepts below, so judge the trimmed value here too.
-						validate: (value) => getTaskPrefixError(String(value ?? "").trim()),
-					});
-					if (clack.isCancel(enteredPrefix)) {
-						abortInitialization();
-						return;
-					}
-					taskPrefix = String(enteredPrefix ?? "").trim();
-				}
-				const taskPrefixError = getTaskPrefixError(taskPrefix ?? "");
-				if (taskPrefixError) {
-					console.error(taskPrefixError);
+				const prefixError = getTaskPrefixError(options.taskPrefix ?? "");
+				if (prefixError) {
+					console.error(prefixError);
 					process.exit(1);
 				}
-
 				const defaultAdvancedConfig = getDefaultAdvancedConfig(existingConfig);
 				const applyAdvancedOptionOverrides = () => {
 					const result: Partial<BacklogConfig> = { ...defaultAdvancedConfig };
@@ -1767,7 +1741,7 @@ addHelpSchema(program.command("init [projectName]"), {
 						definitionOfDone: advancedConfig.definitionOfDone,
 						defaultPort: advancedConfig.defaultPort,
 						autoOpenBrowser: advancedConfig.autoOpenBrowser,
-						taskPrefix: taskPrefix || undefined,
+						taskPrefix: options.taskPrefix,
 					},
 					existingConfig,
 					filesystemOnly,
@@ -1983,7 +1957,12 @@ addHelpSchema(taskCmd.command("create [title]"), {
 		{ name: "due-date", type: "date", description: "Optional due date (YYYY-MM-DD)" },
 		{ name: "acceptanceCriteria", type: "Markdown list item text", description: "Repeat --ac for multiple criteria" },
 		{ name: "ordinal", type: "Integer", description: "Non-negative manual ordering value" },
-		{ name: "parent", type: "Task ID", description: "Existing parent task for subtasks; not a milestone ID" },
+		{
+			name: "milestone",
+			type: "m-N 或唯一名称",
+			description: "正式根任务必填。子任务继承父任务的活动里程碑，独立草稿可省略。",
+		},
+		{ name: "parent", type: "Task ID", description: "本地里程碑任务完整编号，如 M0-001" },
 		{
 			name: "plan",
 			type: "Markdown",
@@ -1997,12 +1976,12 @@ addHelpSchema(taskCmd.command("create [title]"), {
 			description: "Only for finished, verified work created directly in a configured terminal status",
 		},
 	],
-	writes: "Creates a task or draft markdown file through Backlog.md",
+	writes: "正式任务按里程碑从 M0-001 起分号。同仓工作树共享锁，独立克隆需同步后核对重号。",
 	output: "Created task details; use --plain for text output",
 	examples: [
-		'backlog task create "Add OAuth" --ac "Login succeeds"',
-		`backlog task create "Fix session expiry" --type ${TASK_TYPE_EXAMPLE}`,
-		'backlog task create -p {{TASK_ID:1}} "Add tests"',
+		'backlog task create "Add OAuth" -m m-0 --ac "Login succeeds"',
+		`backlog task create "Fix session expiry" -m m-0 --type ${TASK_TYPE_EXAMPLE}`,
+		'backlog task create -p M0-001 "Add tests"',
 	],
 })
 	.option("-d, --description <text>", "task description")
@@ -2034,7 +2013,7 @@ addHelpSchema(taskCmd.command("create [title]"), {
 	.option("--notes <text>", "add implementation notes")
 	.option("--final-summary <text>", "add final summary")
 	.option("--ordinal <number>", "set task ordinal for custom ordering")
-	.option("-m, --milestone <milestone>", "assign task to milestone by ID or title")
+	.option("-m, --milestone <milestone>", "活动里程碑编号或唯一名称，正式根任务必填，子任务继承父任务的里程碑")
 	.option("--draft")
 	.option("-p, --parent <taskId>", "specify existing parent task ID, not a milestone ID")
 	.option(
@@ -2084,6 +2063,7 @@ addHelpSchema(taskCmd.command("create [title]"), {
 			const statuses = await getValidStatuses(core);
 			const config = await core.filesystem.loadConfig();
 			const wizardInput = await runTaskCreateWizard({
+				milestones: await core.fs.listMilestones(),
 				statuses,
 				priorities: config?.priorities,
 				types: config?.types,
@@ -2131,8 +2111,7 @@ addHelpSchema(taskCmd.command("create [title]"), {
 
 		try {
 			const criteria = processAcceptanceCriteriaOptions(options);
-			const milestone =
-				typeof options.milestone === "string" ? await resolveCliMilestoneInput(core, options.milestone) : undefined;
+			const milestone = options.milestone;
 			const { task, filePath } = await core.createTaskFromInput({
 				title: title ?? "",
 				description: options.description || options.desc ? String(options.description || options.desc) : undefined,
@@ -3349,7 +3328,7 @@ async function performEdit(target: EditCommandTarget, requestedIds: string[] | u
 
 	let milestoneValue: string | null | undefined;
 	if (typeof options.milestone === "string") {
-		milestoneValue = await resolveCliMilestoneInput(core, options.milestone);
+		milestoneValue = options.milestone;
 	} else if (options.clearMilestone) {
 		milestoneValue = null;
 	}
@@ -3682,7 +3661,7 @@ function configureEditCommand(cmd: Command) {
 		.option("--clear-due-date", "clear task due date")
 		.option("--ordinal <number>", "set task ordinal for custom ordering")
 		.option("-m, --milestone <milestone>", "assign task to milestone by ID or title")
-		.option("--clear-milestone", "clear task milestone assignment")
+		.option("--clear-milestone", "清除草稿或历史任务的里程碑")
 		.option("--plain", "use plain text output after editing")
 		.option(
 			"--add-label <labels>",
@@ -4272,7 +4251,7 @@ const draftEditCommand = addHelpSchema(draftCmd.command("edit [taskId]"), {
 		{ name: "priority", type: "String", description: "Set priority (configured priorities)" },
 		{ name: "ordinal", type: "Number", description: "Set ordinal for custom ordering" },
 		{ name: "milestone", type: "String", description: "Assign to milestone by ID or title" },
-		{ name: "clear-milestone", type: "Boolean", description: "Clear the milestone assignment" },
+		{ name: "clear-milestone", type: "Boolean", description: "清除草稿或历史任务的里程碑" },
 		{ name: "ac", type: "Comma-separated strings", description: "Add acceptance criteria; repeatable" },
 		{
 			name: "acceptance-criteria",
@@ -4341,7 +4320,7 @@ draftCmd
 
 draftCmd
 	.command("promote <taskId>")
-	.description("promote draft to task")
+	.description("晋升草稿为正式任务，须先用 draft edit -m 指定活动里程碑或继承父任务里程碑")
 	.action(async (taskId: string) => {
 		const cwd = await requireProjectRoot();
 		const core = new Core(cwd);
@@ -4354,7 +4333,11 @@ draftCmd
 				process.exitCode = 1;
 			}
 		} catch (error) {
-			console.error(error instanceof Error ? error.message : String(error));
+			console.error(
+				error instanceof TaskMilestoneError
+					? error.promotionHint(taskId)
+					: String(error instanceof Error ? error.message : error),
+			);
 			process.exitCode = 1;
 		}
 	});
@@ -5678,10 +5661,7 @@ addHelpSchema(configCmd.command("set <key> <value>"), {
 					break;
 				case "taskPrefix":
 				case "prefixes":
-					console.error("Task prefix cannot be changed after initialization.");
-					console.error(
-						"The prefix is set during 'backlog init' and is permanent to avoid breaking existing task IDs.",
-					);
+					console.error("历史任务编号前缀只读。");
 					process.exit(1);
 					break;
 				default:

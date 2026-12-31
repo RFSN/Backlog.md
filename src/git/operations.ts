@@ -545,6 +545,85 @@ export class GitOperations {
 		return await this.resolveRepoRoot(cwd);
 	}
 
+	async allocationRepository() {
+		if (this.config?.filesystemOnly) return null;
+		const { stdout, stderr } = await this.execGit(["rev-parse", "--show-toplevel", "--git-common-dir"], {
+			readOnly: true,
+			env: { LC_ALL: "C" },
+			acceptedExitCodes: [0, 128],
+		});
+		if (!stdout && stderr.includes("not a git repository")) {
+			try {
+				await lstat(join(this.projectRoot, ".git"));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw error;
+			}
+			throw new Error(stderr);
+		}
+		const [root, common] = stdout.trimEnd().split("\n");
+		if (!root || !common) throw new Error(stderr || "无法确定 Git 仓库及共享锁目录。");
+		return { root, common: resolve(this.projectRoot, common) };
+	}
+
+	async allocationSources(paths: string[]) {
+		const read = { readOnly: true, env: { GIT_NO_LAZY_FETCH: "1", GIT_LITERAL_PATHSPECS: "1" } };
+		const [worktrees, refs] = await Promise.all([
+			this.execGit(["worktree", "list", "--porcelain", "-z"], read),
+			this.execGit(["for-each-ref", "--format=%(objectname)%09%(symref)", "refs/heads", "refs/remotes"], read),
+		]);
+		if (refs.stderr || worktrees.stderr) throw new Error(refs.stderr || worktrees.stderr);
+		const roots = worktrees.stdout
+			.split("\0")
+			.filter((line) => line.startsWith("worktree "))
+			.map((line) => line.slice(9));
+		if (!roots.length) throw new Error("Git 工作树列表为空。");
+		const tips = new Set(
+			refs.stdout
+				.split("\n")
+				.filter((line) => line.endsWith("\t"))
+				.map((line) => line.slice(0, -1)),
+		);
+		const blobs = new Map<string, Set<string>>();
+		for (const tip of tips) {
+			const { stdout } = await this.execGit(["ls-tree", "-rz", tip, "--", ...paths], read);
+			for (const entry of stdout.split("\0")) {
+				if (!entry.endsWith(".md")) continue;
+				const tab = entry.indexOf("\t");
+				const hash = entry.slice(0, tab).split(" ")[2];
+				if (!hash) throw new Error("无法读取 Git 文件标识。");
+				const names = blobs.get(hash) ?? new Set<string>();
+				names.add(entry.slice(tab + 1));
+				blobs.set(hash, names);
+			}
+		}
+		return { roots, blobs };
+	}
+
+	async *allocationContents(blobs: Map<string, Set<string>>) {
+		const hashes = [...blobs.keys()];
+		const batchSize = 60;
+		for (let offset = 0; offset < hashes.length; offset += batchSize) {
+			const group = hashes.slice(offset, offset + batchSize);
+			const { stdout } = await this.execGit(["cat-file", "--batch"], {
+				readOnly: true,
+				input: `${group.join("\n")}\n`,
+				env: { GIT_NO_LAZY_FETCH: "1" },
+			});
+			const buffer = Buffer.from(stdout);
+			let cursor = 0;
+			for (const hash of group) {
+				const end = buffer.indexOf(10, cursor);
+				const [actual, type, size] = buffer.toString("utf8", cursor, end).split(" ");
+				const limit = end + 1 + Number(size);
+				if (actual !== hash || type !== "blob" || buffer[limit] !== 10) throw new Error(`无法读取 Git 对象 ${hash}。`);
+				const content = buffer.toString("utf8", end + 1, limit);
+				for (const path of blobs.get(hash) ?? []) yield { path, content };
+				cursor = limit + 1;
+			}
+		}
+	}
+
 	async listWorktreePaths(): Promise<string[]> {
 		if (!(await this.isRepository())) {
 			return [];

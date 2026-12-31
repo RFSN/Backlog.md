@@ -187,7 +187,7 @@ export function generateTaskCreateSchema(config: BacklogConfig): JsonSchema {
 				type: "string",
 				minLength: 1,
 				maxLength: 100,
-				description: "Optional milestone label (trimmed).",
+				description: "活动里程碑编号 m-N 或唯一名称。正式根任务必填，独立草稿可省略。",
 			},
 			labels: {
 				type: "array",
@@ -308,7 +308,7 @@ export function generateTaskEditSchema(config: BacklogConfig): JsonSchema {
 				type: "string",
 				minLength: 1,
 				maxLength: 100,
-				description: "Set milestone label (string) or clear it (null).",
+				description: "草稿晋升时指定活动里程碑。里程碑编号任务禁止清空或更换里程碑。",
 			},
 			labels: {
 				type: "array",

@@ -1,6 +1,6 @@
 import type { Dirent } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import lockfile from "proper-lockfile";
 import {
@@ -10,6 +10,7 @@ import {
 	DEFAULT_STATUSES,
 	FALLBACK_STATUS,
 } from "../constants/index.ts";
+import { GitOperations } from "../git/operations.ts";
 import { parseFrontmatter, stringifyFrontmatter } from "../markdown/frontmatter.ts";
 import {
 	parseDecision,
@@ -47,6 +48,7 @@ import { normalizeDocumentRelativePath, normalizeDocumentSubPath } from "../util
 import { normalizeDueDate } from "../utils/due-date.ts";
 import type { DraftIdentityFindings } from "../utils/duplicate-detection.ts";
 import { AmbiguousIdError, isAmbiguousIdError } from "../utils/entity-id.ts";
+import { requireActiveMilestone } from "../utils/milestone-storage.ts";
 import {
 	buildGlobPattern,
 	extractAnyPrefix,
@@ -54,7 +56,9 @@ import {
 	filenameMatchesId,
 	generateNextId,
 	idForFilename,
+	nextMilestoneTaskId,
 	normalizeId,
+	parseMilestoneTaskId,
 } from "../utils/prefix-config.ts";
 import { matchesProjectFilter } from "../utils/project-config.ts";
 import { normalizeStatusSet, statusMatchesSet } from "../utils/status-filter.ts";
@@ -64,6 +68,7 @@ import {
 	AmbiguousTaskIdError,
 	draftIdsMatchLoosely,
 	extractDraftIdFromFilename,
+	extractTaskIdFromFilename,
 	findDuplicateDraftFilenameGroups,
 	getTaskPath,
 	isAmbiguousTaskIdError,
@@ -722,32 +727,8 @@ export class FileSystem {
 	}
 
 	private async getGitCommonDir(): Promise<string | null> {
-		try {
-			const config = await this.loadConfig();
-			if (config?.filesystemOnly) {
-				return null;
-			}
-		} catch {
-			// If config cannot be read, still try git and fall back to the backlog directory on failure.
-		}
-
-		try {
-			const subprocess = Bun.spawn(["git", "rev-parse", "--git-common-dir"], {
-				cwd: this.projectRoot,
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "ignore",
-				env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } as Record<string, string>,
-			});
-			const stdoutPromise = subprocess.stdout ? new Response(subprocess.stdout).text() : Promise.resolve("");
-			const [exitCode, stdout] = await Promise.all([subprocess.exited, stdoutPromise]);
-			if (exitCode !== 0) return null;
-			const commonDir = stdout.trim();
-			if (!commonDir) return null;
-			return isAbsolute(commonDir) ? commonDir : resolve(this.projectRoot, commonDir);
-		} catch {
-			return null;
-		}
+		const git = new GitOperations(this.projectRoot, await this.loadConfig());
+		return (await git.allocationRepository())?.common ?? null;
 	}
 
 	private async getCreateLockTarget(backlogDir: string): Promise<CreateLockTarget> {
@@ -765,12 +746,7 @@ export class FileSystem {
 		};
 	}
 
-	// Uses a maintained lockfile with stale-lock recovery; USE_GLOBAL_TASK_ID_LOCK=false restores legacy behavior.
 	async withCreateLock<T>(fn: () => Promise<T>, options: CreateLockOptions = {}): Promise<T> {
-		if (process.env.USE_GLOBAL_TASK_ID_LOCK?.toLowerCase() === "false") {
-			return await fn();
-		}
-
 		const backlogDir = await this.getBacklogDir();
 		const lockTarget = await this.getCreateLockTarget(backlogDir);
 		const timeoutMs = options.timeoutMs ?? DEFAULT_CREATE_LOCK_TIMEOUT_MS;
@@ -788,23 +764,8 @@ export class FileSystem {
 		);
 	}
 
-	/**
-	 * Per-task counterpart of the create lock, used to serialize a task's read-modify-write.
-	 * It fails fast instead of waiting: on contention the caller (human or agent) decides
-	 * whether to retry, and nothing is merged or overwritten behind their back.
-	 *
-	 * The lock target is the task file itself because proper-lockfile keys its in-process
-	 * lock registry by target path: a shared target with per-task lockfile paths would
-	 * clobber concurrent locks held by one process. Unlike the create lock, the lockfile
-	 * lives under this project's backlog directory rather than the shared git common dir:
-	 * an edit protects one file, so sibling worktrees editing their own copy of a task must
-	 * not fail each other. USE_GLOBAL_TASK_ID_LOCK=false bypasses it like the create lock.
-	 */
+	// proper-lockfile 按目标路径登记进程内锁，编辑锁必须以各工作树中的实际任务文件为目标。
 	async withTaskLock<T>(task: Pick<Task, "id" | "filePath">, fn: () => Promise<T>): Promise<T> {
-		if (process.env.USE_GLOBAL_TASK_ID_LOCK?.toLowerCase() === "false") {
-			return await fn();
-		}
-
 		const filePath = task.filePath?.trim();
 		if (!filePath) {
 			throw new Error(`Cannot lock task ${task.id} for editing without its file path.`);
@@ -818,9 +779,6 @@ export class FileSystem {
 	 * while two editors of the same draft file still fail fast against each other.
 	 */
 	async withDraftLock<T>(reference: DraftFileReference, fn: () => Promise<T>): Promise<T> {
-		if (process.env.USE_GLOBAL_TASK_ID_LOCK?.toLowerCase() === "false") {
-			return await fn();
-		}
 		return await this.withEntityFileLock("draft", reference.canonicalId, reference.filePath, fn);
 	}
 
@@ -945,8 +903,13 @@ export class FileSystem {
 		const loadedFromPath = task.filePath?.trim() ? task.filePath : undefined;
 		// 看板上的任务按里程碑换子目录、保留文件名；归档区的任务仍原地写回。
 		if (!isDraft && (!loadedFromPath || isWithinDirectory(resolve(directory), resolve(loadedFromPath)))) {
-			const subdirectory = join(directory, await this.getTaskSubdirectory(task));
-			return { id, filePath: join(subdirectory, loadedFromPath ? basename(loadedFromPath) : filename), loadedFromPath };
+			const folder = await this.getTaskSubdirectory(task);
+			const newName = folder && parseMilestoneTaskId(id) ? `${id}.md` : filename;
+			return {
+				id,
+				filePath: join(directory, folder, loadedFromPath ? basename(loadedFromPath) : newName),
+				loadedFromPath,
+			};
 		}
 		return { id, filePath: isDraft ? namedPath : (loadedFromPath ?? namedPath), loadedFromPath };
 	}
@@ -1297,6 +1260,84 @@ export class FileSystem {
 		}
 	}
 
+	async resolveTaskScope(input: Pick<Task, "milestone" | "parentTaskId">) {
+		const parentId = input.parentTaskId?.trim();
+		const parent = parentId ? await this.loadTask(parentId) : null;
+		const parsed = parent && parseMilestoneTaskId(parent.id);
+		if (parentId && parsed?.id !== parentId.toUpperCase()) throw new Error("请指定完整的里程碑父任务编号。");
+		if (parentId && (!parsed || parsed.milestone !== parent?.milestone))
+			throw new Error("父任务必须是本地有效的里程碑任务。");
+		const [active, archived] = await Promise.all([
+			this.listMilestonesInDirectory(this.milestonesDir, true),
+			this.listMilestonesInDirectory(this.archiveMilestonesDir, true),
+		]);
+		const milestone = requireActiveMilestone(
+			input.milestone === undefined ? parsed?.milestone : input.milestone,
+			active,
+			archived,
+		);
+		if (parsed && milestone !== parsed.milestone) throw new Error("子任务与父任务的里程碑必须一致。");
+		return { milestone, parentTaskId: parsed?.id };
+	}
+
+	async allocateTaskIdentity(input: Pick<Task, "milestone" | "parentTaskId">, reserved: string[] = []) {
+		const scope = await this.resolveTaskScope(input);
+		const occupied = await this.occupiedIds("task");
+		return { ...scope, id: nextMilestoneTaskId([...reserved, ...occupied], scope.milestone, scope.parentTaskId) };
+	}
+
+	private async occupiedIds(kind: "task" | "milestone") {
+		const directories =
+			kind === "task"
+				? [DEFAULT_DIRECTORIES.TASKS, ...ARCHIVED_TASK_DIRECTORIES]
+				: [DEFAULT_DIRECTORIES.MILESTONES, DEFAULT_DIRECTORIES.ARCHIVE_MILESTONES];
+		const git = new GitOperations(this.projectRoot, await this.loadConfig());
+		const repository = await git.allocationRepository();
+		const roots = new Set([this.backlogDir]);
+		const ids = new Set<string>();
+		const reserve = (path: string, content: string) => {
+			const name = basename(path);
+			const fileId = kind === "task" ? extractTaskIdFromFilename(name) : /^m-(\d+)(?=$|[ .-])/i.exec(name)?.[0];
+			if (!fileId) return;
+			ids.add(fileId);
+			try {
+				const stored = kind === "task" ? parseMarkdown(content).frontmatter.id : parseMilestone(content).id;
+				if (typeof stored !== "string" || !stored.trim()) throw new Error("缺少编号");
+				ids.add(stored);
+				if (stored.toLowerCase() !== fileId.toLowerCase())
+					console.warn(`编号冲突，已同时保留 ${fileId} 和 ${stored}（${path}）。`);
+			} catch (error) {
+				throw new Error(`无法核对编号 ${path}：${String(error)}`, { cause: error });
+			}
+		};
+		if (repository) {
+			const paths = directories.map((dir) => join(this.backlogDirName, dir).split(sep).join("/"));
+			const { roots: trees, blobs } = await git.allocationSources(paths);
+			for (const tree of trees) roots.add(join(tree, relative(repository.root, this.backlogDir)));
+			for await (const { path, content } of git.allocationContents(blobs)) reserve(path, content);
+		}
+		for (const root of roots)
+			for (const directory of directories) {
+				const cwd = join(root, directory);
+				try {
+					await stat(cwd);
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+					throw error;
+				}
+				const files = await Array.fromAsync(new Bun.Glob("**/*.md").scan({ cwd, followSymlinks: true }));
+				for (let start = 0; start < files.length; start += 32) {
+					await Promise.all(
+						files.slice(start, start + 32).map(async (name) => {
+							const path = join(cwd, name);
+							reserve(path, await Bun.file(path).text());
+						}),
+					);
+				}
+			}
+		return ids;
+	}
+
 	async promoteDraft(draftId: string): Promise<boolean> {
 		// Whole-file operation: filename binding decides which file is promoted; frontmatter
 		// equivalence is not required. Duplicate numeric identities still fail closed.
@@ -1308,18 +1349,8 @@ export class FileSystem {
 				const draft = await this.loadDraftFromFile(sourcePath);
 				if (!draft) return false;
 
-				// Get task prefix from config (default: "task")
 				const config = await this.loadConfig();
-				const taskPrefix = config?.prefixes?.task ?? "task";
-
-				// Get existing task IDs to generate next ID
-				// Include both active and archived tasks to prevent ID collisions
-				const existingTasks = await this.listTasks();
-				const archivedTasks = await this.listArchivedTasks();
-				const existingIds = [...existingTasks, ...archivedTasks].map((t) => t.id);
-
-				// Generate new task ID
-				const newTaskId = generateNextId(existingIds, taskPrefix, config?.zeroPaddedIds);
+				const { id: newTaskId, milestone, parentTaskId } = await this.allocateTaskIdentity(draft);
 
 				const promotedStatus =
 					!draft.status || draft.status.trim().toLowerCase() === "draft"
@@ -1330,6 +1361,8 @@ export class FileSystem {
 				const promotedTask: Task = {
 					...draft,
 					id: newTaskId,
+					milestone,
+					parentTaskId,
 					status: promotedStatus,
 					// The path must be cleared so the save writes a new file. Left set, the save would take
 					// over the source file, and removing the source afterwards would delete the only copy.
@@ -2089,18 +2122,31 @@ ${rawContent.trim()}
 	}
 
 	// Milestone operations
-	private async listMilestonesInDirectory(milestonesDir: string): Promise<Milestone[]> {
-		const milestoneFiles = await Array.fromAsync(
-			new Bun.Glob("m-*.md").scan({ cwd: milestonesDir, followSymlinks: true }),
-		);
+	private async listMilestonesInDirectory(milestonesDir: string, strict = false): Promise<Milestone[]> {
+		let files: string[];
+		try {
+			files = await readdir(milestonesDir);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw error;
+		}
 		const milestones: Milestone[] = [];
-		for (const file of milestoneFiles) {
-			if (file.toLowerCase() === "readme.md") continue;
+		for (const file of files) {
+			if (!/^m-.*\.md$/i.test(file)) continue;
+			const path = join(milestonesDir, file);
 			try {
-				const content = await Bun.file(join(milestonesDir, file)).text();
-				milestones.push(parseMilestone(content));
-			} catch {
-				// Match task loading: one malformed file must not hide every valid item.
+				const milestone = parseMilestone(await Bun.file(path).text());
+				if (
+					strict &&
+					(!/^m-(0|[1-9]\d*)$/i.test(milestone.id) ||
+						!milestone.title.trim() ||
+						(!file.toLowerCase().startsWith(`${milestone.id.toLowerCase()} `) &&
+							file.toLowerCase() !== `${milestone.id.toLowerCase()}.md`))
+				)
+					throw new Error("里程碑编号或名称无效");
+				milestones.push(milestone);
+			} catch (error) {
+				if (strict) throw new Error(`里程碑文件无效 ${path}：${String(error)}`, { cause: error });
 			}
 		}
 		return milestones.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
@@ -2144,43 +2190,13 @@ ${rawContent.trim()}
 			// Ensure milestones directory exists
 			await mkdir(milestonesDir, { recursive: true });
 
-			// Find next available milestone ID
-			const archiveMilestonesDir = await this.getArchiveMilestonesDir();
-			await mkdir(archiveMilestonesDir, { recursive: true });
-			const [existingFiles, archivedFiles] = await Promise.all([
-				Array.fromAsync(new Bun.Glob("m-*.md").scan({ cwd: milestonesDir, followSymlinks: true })),
-				Array.fromAsync(new Bun.Glob("m-*.md").scan({ cwd: archiveMilestonesDir, followSymlinks: true })),
-			]);
-			const parseMilestoneId = async (dir: string, file: string): Promise<number | null> => {
-				if (file.toLowerCase() === "readme.md") {
-					return null;
-				}
-				const filepath = join(dir, file);
-				try {
-					const content = await Bun.file(filepath).text();
-					const parsed = parseMilestone(content);
-					const parsedIdMatch = parsed.id.match(/^m-(\d+)$/i);
-					if (parsedIdMatch?.[1]) {
-						return Number.parseInt(parsedIdMatch[1], 10);
-					}
-				} catch {
-					// Fall through to filename-based fallback.
-				}
-				const filenameIdMatch = file.match(/^m-(\d+)/i);
-				if (filenameIdMatch?.[1]) {
-					return Number.parseInt(filenameIdMatch[1], 10);
-				}
-				return null;
-			};
-			const existingIds = (
-				await Promise.all([
-					...existingFiles.map((file) => parseMilestoneId(milestonesDir, file)),
-					...archivedFiles.map((file) => parseMilestoneId(archiveMilestonesDir, file)),
-				])
-			).filter((id): id is number => typeof id === "number" && id >= 0);
-
-			const nextId = existingIds.length > 0 ? Math.max(...existingIds) + 1 : 0;
-			const id = `m-${nextId}`;
+			const ids = await this.occupiedIds("milestone");
+			let next = 0n;
+			for (const value of ids) {
+				const digits = /^m-(\d+)$/i.exec(value)?.[1];
+				if (digits && BigInt(digits) >= next) next = BigInt(digits) + 1n;
+			}
+			const id = `m-${next}`;
 
 			const filename = this.buildMilestoneFilename(id, title);
 			const content = this.serializeMilestoneContent(
@@ -2315,7 +2331,7 @@ ${description || `Milestone: ${title}`}`,
 			const archiveDir = await this.getArchiveMilestonesDir();
 			const targetPath = join(archiveDir, milestoneMatch.file);
 			await this.ensureDirectoryExists(dirname(targetPath));
-			await rename(milestoneMatch.filepath, targetPath);
+			await this.withCreateLock(() => rename(milestoneMatch.filepath, targetPath));
 
 			return {
 				success: true,

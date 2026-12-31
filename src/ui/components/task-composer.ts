@@ -136,6 +136,7 @@ export function deletionEnd(value: string, caretIndex: number): number {
 }
 
 export type TaskComposerValues = {
+	milestone?: string;
 	title: string;
 	description: string;
 	status: string;
@@ -342,6 +343,7 @@ export function toTaskCreateInput(values: TaskComposerValues): TaskCreateInput {
 	return {
 		title,
 		status: values.status,
+		...(values.milestone && { milestone: values.milestone }),
 		...(description && { description }),
 		...(dueDate && { dueDate }),
 		...(values.type && { type: values.type }),
@@ -387,6 +389,7 @@ function displayChoice(value: string): string {
 }
 
 export type TaskComposerOptions = {
+	milestones?: readonly { id: string; title: string }[];
 	screen: ScreenInterface;
 	statuses: readonly string[];
 	types?: readonly string[];
@@ -771,6 +774,30 @@ export async function openTaskComposer(options: TaskComposerOptions): Promise<Ta
 		const submit = async () => {
 			if (pickerOpen || controller.submitting) return;
 			syncInputs();
+			const choices = options.milestones;
+			controller.values.milestone = undefined;
+			if (choices && controller.values.status.toLowerCase() !== "draft" && controller.values.title.trim()) {
+				if (!choices.length) {
+					controller.error = "请先运行 backlog milestone add 创建活动里程碑。";
+					showError();
+					return;
+				}
+				pickerOpen = true;
+				try {
+					const selected = await openSingleSelectFilterPopup({
+						screen: options.screen,
+						title: "活动里程碑",
+						choices: choices.map(({ id, title }) => ({ label: `${id} · ${title}`, value: id })),
+						selectedValue: "",
+					});
+					if (!selected) return;
+					controller.values.milestone = selected;
+				} finally {
+					pickerOpen = false;
+					applyLayout();
+					focusField("create");
+				}
+			}
 			errorBox.setContent(" Creating task...");
 			options.screen.render();
 			const task = await controller.create(options.persist);

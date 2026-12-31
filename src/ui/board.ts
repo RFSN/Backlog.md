@@ -1243,9 +1243,10 @@ export async function renderBoardTui(
 			let creationError: unknown;
 			let hadPendingUpdate = false;
 			try {
-				task = await runWithModalGuard(() =>
+				task = await runWithModalGuard(async () =>
 					(options?.taskComposer ?? openTaskComposer)({
 						screen,
+						milestones: options?.createTask && !options.core ? undefined : await (await getCore()).fs.listMilestones(),
 						statuses: configuredWorkflowStatuses,
 						types: options?.types,
 						priorities: options?.priorities,

@@ -676,6 +676,7 @@ function toInitialWizardValues(input: { title?: string } & Partial<Task>): TaskW
 export async function runTaskCreateWizard(
 	options: {
 		initialTitle?: string;
+		milestones?: readonly TaskWizardTaskOption[];
 	} & WizardOptions,
 ): Promise<TaskCreateInput | null> {
 	const initialValues = toInitialWizardValues({ title: options.initialTitle ?? "" });
@@ -728,6 +729,24 @@ export async function runTaskCreateWizard(
 		...(values.implementationPlan.trim().length > 0 && { implementationPlan: values.implementationPlan }),
 		...(values.implementationNotes.trim().length > 0 && { implementationNotes: values.implementationNotes }),
 	};
+	if (options.milestones && values.status.toLowerCase() !== "draft") {
+		if (!options.milestones.length) {
+			clack.log.error("请先运行 backlog milestone add 创建活动里程碑。");
+			return null;
+		}
+		try {
+			const answer = await (options.promptImpl ?? clackPromptRunner)({
+				type: "select",
+				name: "milestone",
+				message: "活动里程碑",
+				options: options.milestones.map(({ id, title }) => ({ label: `${id} · ${title}`, value: id })),
+			});
+			input.milestone = String(answer.milestone ?? "");
+		} catch (error) {
+			if (error instanceof TaskWizardCancelledError) return null;
+			throw error;
+		}
+	}
 	return input;
 }
 

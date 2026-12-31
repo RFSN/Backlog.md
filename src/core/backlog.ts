@@ -1,11 +1,6 @@
-import { mkdir, rename as moveFile, readFile, stat, unlink } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
-import {
-	ARCHIVED_TASK_DIRECTORIES,
-	DEFAULT_DIRECTORIES,
-	DEFAULT_STATUSES,
-	FALLBACK_STATUS,
-} from "../constants/index.ts";
+import { mkdir, rename as moveFile, readFile, unlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { DEFAULT_DIRECTORIES, DEFAULT_STATUSES, FALLBACK_STATUS } from "../constants/index.ts";
 import {
 	type DraftFileReference,
 	DraftIdentityError,
@@ -55,12 +50,12 @@ import { isAmbiguousIdError } from "../utils/entity-id.ts";
 import { findBacklogRoot } from "../utils/find-backlog-root.ts";
 import { generateNextDecisionId, generateNextDocId } from "../utils/id-generators.ts";
 import { createMilestoneFilterValueResolver } from "../utils/milestone-filter.ts";
+import { resolveMilestoneInputForStorage } from "../utils/milestone-storage.ts";
 import {
-	extractIdFromFilename,
 	generateNextId as generateNextPrefixedId,
-	generateNextSubtaskId,
 	getPrefixForType,
 	normalizeId,
+	parseMilestoneTaskId,
 } from "../utils/prefix-config.ts";
 import { formatValidPriorityValues, resolvePriorityValue } from "../utils/priority-config.ts";
 import {
@@ -92,13 +87,11 @@ import {
 	AmbiguousTaskIdError,
 	canonicalTaskId,
 	extractDraftIdFromFilename,
-	extractTaskIdFromFilename,
 	findDuplicateDraftFilenameGroups,
 	getTaskPath,
 	LOCAL_TASK_LOOKUP_HINT,
 	normalizeTaskId,
 	normalizeTaskIdentity,
-	scanConfiguredTaskFiles,
 	taskIdsEqual,
 } from "../utils/task-path.ts";
 import { applyTaskFilters, createTaskSearchIndex } from "../utils/task-search.ts";
@@ -1693,10 +1686,6 @@ export class Core {
 		}
 	}
 
-	private async getBacklogDirectoryName(): Promise<string> {
-		return this.fs.backlogDirName;
-	}
-
 	async shouldAutoCommit(overrideValue?: boolean): Promise<boolean> {
 		const config = await this.fs.loadConfig();
 		this.git.setConfig(config);
@@ -1916,142 +1905,24 @@ export class Core {
 		}
 	}
 
-	// ID generation
-	/**
-	 * Generates the next ID for a given entity type.
-	 *
-	 * @param type - The entity type (Task, Draft, Document, Decision). Defaults to Task.
-	 * @param parent - Optional parent ID for subtask generation (only applicable for tasks).
-	 * @returns The next available ID (e.g., "task-42", "draft-5", "doc-3")
-	 *
-	 * Folder scanning by type:
-	 * - Task: /tasks and the archived task directories, cross-branch (if enabled), remote (if enabled)
-	 * - Draft: /drafts only
-	 * - Document: /docs and the archived documents
-	 * - Decision: /decisions and the archived decisions
-	 */
-	async generateNextId(type: EntityType = EntityType.Task, parent?: string): Promise<string> {
-		const config = await this.fs.loadConfig();
-		const prefix = getPrefixForType(type, config ?? undefined);
-
-		// Collect existing IDs based on entity type
-		const allIds = await this.getExistingIdsForType(type);
-
-		if (parent) {
-			// Subtask generation (only applicable for tasks)
-			const normalizedParent = allIds.find((id) => taskIdsEqual(parent, id)) ?? normalizeTaskId(parent);
-			return generateNextSubtaskId(allIds, normalizedParent, prefix, config?.zeroPaddedIds);
-		}
-
-		return generateNextPrefixedId(allIds, prefix, config?.zeroPaddedIds);
-	}
-
-	/**
-	 * Task files found by name in this project's tasks folder and archived task folders and, inside
-	 * a Git repository, in the same folders of every other worktree. A file reserves the number in
-	 * its name whatever its frontmatter says, and worktrees share the task ID namespace before their
-	 * files are committed.
-	 */
-	private async loadTaskFileNameEntries(taskPrefix: string): Promise<BranchTaskStateEntry[]> {
-		const backlogDir = await this.getBacklogDirectoryName();
-		const projectRoot = this.fs.rootDir;
-		// This project is always read: outside a Git repository there is no worktree list to find it in.
-		const entries = await this.loadTaskFileNameEntriesFromProject(projectRoot, backlogDir, taskPrefix, projectRoot);
-
-		const [repoRoot, worktreeRoots] = await Promise.all([this.git.getRepositoryRoot(), this.git.listWorktreePaths()]);
-		if (!repoRoot) {
-			return entries;
-		}
-		const projectRelativePath = relative(repoRoot, projectRoot);
-		if (projectRelativePath.startsWith("..") || isAbsolute(projectRelativePath)) {
-			return entries;
-		}
-
-		for (const worktreeRoot of worktreeRoots) {
-			const worktreeProjectRoot = projectRelativePath ? join(worktreeRoot, projectRelativePath) : worktreeRoot;
-			if (worktreeProjectRoot === projectRoot) continue;
-			entries.push(
-				...(await this.loadTaskFileNameEntriesFromProject(worktreeProjectRoot, backlogDir, taskPrefix, worktreeRoot)),
-			);
-		}
-
-		return entries;
-	}
-
-	/**
-	 * Task files found by name under one project root: this project, or the same project in another
-	 * worktree. `worktreeRoot` labels the entries with the place they were found in.
-	 */
-	private async loadTaskFileNameEntriesFromProject(
-		projectRoot: string,
-		backlogDir: string,
-		taskPrefix: string,
-		worktreeRoot: string,
-	): Promise<BranchTaskStateEntry[]> {
-		const directories: Array<{ path: string; type: "task" | "archived" }> = [
-			{ path: join(projectRoot, backlogDir, DEFAULT_DIRECTORIES.TASKS), type: "task" },
-			...ARCHIVED_TASK_DIRECTORIES.map((directory) => ({
-				path: join(projectRoot, backlogDir, directory),
-				type: "archived" as const,
-			})),
-		];
-		const entries: BranchTaskStateEntry[] = [];
-
-		for (const { path, type } of directories) {
-			let files: string[];
-			try {
-				files = await scanConfiguredTaskFiles(path, taskPrefix);
-			} catch {
-				continue;
-			}
-
-			for (const file of files) {
-				const id = extractTaskIdFromFilename(basename(file)) ?? extractIdFromFilename(basename(file), taskPrefix);
-				if (!id) continue;
-
-				const filePath = join(path, file);
-				const stats = await stat(filePath).catch(() => null);
-				entries.push({
-					id,
-					type,
-					branch: `worktree:${worktreeRoot}`,
-					path: filePath,
-					lastModified: stats?.mtime ?? new Date(0),
-				});
-			}
-		}
-
-		return entries;
-	}
-
-	/**
-	 * Every task ID that is taken: tasks on the board and archived tasks, in the working copy, in
-	 * sibling worktrees and (when cross-branch checks are enabled) in the scanned branches. An
-	 * archived task keeps its ID, so allocation never hands that ID out again.
-	 */
-	private async getOccupiedTaskIds(): Promise<string[]> {
+	async allocateTaskIdentity(input: Pick<Task, "milestone" | "parentTaskId">, reserved: string[] = []) {
 		const snapshot = await this.loadTasksWithStableBranchSnapshot({ forceRemoteRefresh: true });
-		const config = snapshot.config;
-		const taskPrefix = config?.prefixes?.task ?? "task";
-		if (!snapshot.identityIndex) throw new Error("Task corpus identity index was not initialized");
-
-		// The identity index holds the IDs stored in frontmatter. A number is also taken when a file
-		// name claims it, in this project or in a worktree of the same repository.
-		const fileNameEntries = await this.loadTaskFileNameEntries(taskPrefix);
-		const occupiedIds = new Set(snapshot.identityIndex.getOccupiedIds());
-		for (const entry of fileNameEntries) occupiedIds.add(entry.id);
-		return [...occupiedIds];
+		if (!snapshot.identityIndex) throw new Error("任务编号索引缺失。");
+		return this.fs.allocateTaskIdentity(input, [...snapshot.identityIndex.getOccupiedIds(), ...reserved]);
 	}
 
-	/**
-	 * Gets all existing IDs for a given entity type.
-	 * Used internally by generateNextId to determine the next available ID.
-	 */
-	private async getExistingIdsForType(type: EntityType): Promise<string[]> {
+	async generateNextId(type: EntityType = EntityType.Task, parent?: string): Promise<string> {
+		if (type === EntityType.Task) return (await this.allocateTaskIdentity({ parentTaskId: parent })).id;
+		const config = await this.fs.loadConfig();
+		return generateNextPrefixedId(
+			await this.getExistingIdsForType(type),
+			getPrefixForType(type, config ?? undefined),
+			config?.zeroPaddedIds,
+		);
+	}
+
+	private async getExistingIdsForType(type: Exclude<EntityType, EntityType.Task>): Promise<string[]> {
 		switch (type) {
-			case EntityType.Task: {
-				return this.getOccupiedTaskIds();
-			}
 			case EntityType.Draft: {
 				return this.fs.listOccupiedDraftIds();
 			}
@@ -2163,9 +2034,7 @@ export class Core {
 		const requestedStatus = input.status?.trim();
 		const isDraft = requestedStatus?.toLowerCase() === "draft";
 		const requestedParentTaskId = input.parentTaskId?.trim();
-
-		// Generate ID with appropriate entity type - drafts get DRAFT-X, tasks get TASK-X
-		const entityType = isDraft ? EntityType.Draft : EntityType.Task;
+		if (input.parentTaskId !== undefined && !requestedParentTaskId) throw new Error("父任务编号无效。");
 
 		const normalizedLabels = normalizeStringList(input.labels) ?? [];
 		const normalizedAssignees = normalizeStringList(input.assignee) ?? [];
@@ -2217,11 +2086,20 @@ export class Core {
 			input.assignee === undefined ? (normalizeStringList(config?.defaultAssignee) ?? []) : normalizedAssignees;
 		const autoCommitEnabled = await this.shouldAutoCommit(autoCommit);
 
-		const { task, write } = await this.withCreateLock(async () => {
+		return this.persistCreatedTask(isDraft, autoCommitEnabled, async () => {
 			const parentTaskId = requestedParentTaskId
 				? await this.resolveParentTaskIdForCreate(requestedParentTaskId)
 				: undefined;
-			const id = await this.generateNextId(entityType, isDraft ? undefined : parentTaskId);
+			const scope = { parentTaskId, milestone: input.milestone };
+			const { id, milestone } = isDraft
+				? {
+						id: await this.generateNextId(EntityType.Draft),
+						milestone:
+							parentTaskId || input.milestone !== undefined
+								? (await this.fs.resolveTaskScope(scope)).milestone
+								: undefined,
+					}
+				: await this.allocateTaskIdentity(scope);
 			// Validated inside the create lock, against the allocated identity: a record can hold a
 			// dangling dependency on exactly this not-yet-existing ID, so materializing it with a
 			// dependency pointing back would store a cycle that no later edit could have created.
@@ -2260,10 +2138,7 @@ export class Core {
 				...(type && { type }),
 				...(project && { project }),
 				...(typeof ordinal === "number" && { ordinal }),
-				...(typeof input.milestone === "string" &&
-					input.milestone.trim().length > 0 && {
-						milestone: input.milestone.trim(),
-					}),
+				...(milestone && { milestone }),
 				...(typeof input.description === "string" && { description: input.description }),
 				...(typeof input.implementationPlan === "string" && { implementationPlan: input.implementationPlan }),
 				...(typeof input.implementationNotes === "string" && { implementationNotes: input.implementationNotes }),
@@ -2272,6 +2147,13 @@ export class Core {
 				...(definitionOfDoneItems && definitionOfDoneItems.length > 0 && { definitionOfDoneItems }),
 			};
 
+			return task;
+		});
+	}
+
+	private async persistCreatedTask(isDraft: boolean, autoCommitEnabled: boolean, prepare: () => Promise<Task>) {
+		const { task, write } = await this.withCreateLock(async () => {
+			const task = await prepare();
 			const targetPath = await this.fs.getTaskWritePath(task, isDraft);
 			const previousIndexEntries = autoCommitEnabled ? await this.git.getIndexEntries(targetPath) : undefined;
 			const filePath = await this.writePreparedTask(task, isDraft);
@@ -2331,16 +2213,15 @@ export class Core {
 	}
 
 	async createTask(task: Task, autoCommit?: boolean): Promise<string> {
-		if (!task.status) {
-			const config = await this.fs.loadConfig();
-			task.status = config?.defaultStatus || FALLBACK_STATUS;
-		}
-
-		const autoCommitEnabled = await this.shouldAutoCommit(autoCommit);
-		const filepath = await this.writePreparedTask(task, false);
-		await this.finalizeCreatedTask(task, filepath, false, autoCommitEnabled);
-
-		return filepath;
+		const { filePath } = await this.persistCreatedTask(false, await this.shouldAutoCommit(autoCommit), async () => {
+			const identity = await this.allocateTaskIdentity(task);
+			const status = task.status || (await this.fs.loadConfig())?.defaultStatus || FALLBACK_STATUS;
+			const record = { ...task, ...identity, status, filePath: undefined };
+			const { invalid } = await validateDependencies(record.dependencies ?? [], this, record);
+			if (invalid.length) throw formatMissingDependenciesError(invalid);
+			return record;
+		});
+		return filePath;
 	}
 
 	/**
@@ -2408,7 +2289,16 @@ export class Core {
 		input: TaskUpdateInput,
 		statusResolver: (status: string) => Promise<string>,
 	): Promise<{ task: Task; mutated: boolean }> {
-		if (input.milestone !== undefined) assertTaskMilestone(task.id, input.milestone);
+		let milestone = input.milestone;
+		if (typeof milestone === "string") {
+			if (/^draft-/i.test(task.id) || parseMilestoneTaskId(task.id)) {
+				milestone = (await this.fs.resolveTaskScope({ milestone, parentTaskId: task.parentTaskId })).milestone;
+			} else {
+				const [active, archived] = await Promise.all([this.fs.listMilestones(), this.fs.listArchivedMilestones()]);
+				milestone = resolveMilestoneInputForStorage(milestone, active, archived);
+			}
+		}
+		if (milestone !== undefined) assertTaskMilestone(task.id, milestone);
 		assertSectionInputsSafe(input);
 		if (
 			input.acceptanceCriteria !== undefined ||
@@ -2501,9 +2391,8 @@ export class Core {
 			}
 		}
 
-		if (input.milestone !== undefined) {
-			const normalizedMilestone =
-				input.milestone === null ? undefined : input.milestone.trim().length > 0 ? input.milestone.trim() : undefined;
+		if (milestone !== undefined) {
+			const normalizedMilestone = milestone?.trim() || undefined;
 			if ((task.milestone ?? undefined) !== normalizedMilestone) {
 				if (normalizedMilestone === undefined) {
 					delete task.milestone;
@@ -3165,7 +3054,8 @@ export class Core {
 			});
 
 			const { promotedTask, savedPath } = await this.withCreateLock(async () => {
-				const newTaskId = await this.generateNextId(EntityType.Task, draft.parentTaskId);
+				const identity = await this.allocateTaskIdentity({ ...draft, milestone: input.milestone ?? draft.milestone });
+				const newTaskId = identity.id;
 				// Same guard as creation: a stored dangling reference can name exactly this allocated
 				// ID, so the record's dependencies are re-validated against its final identity. Only
 				// the self/cycle guard matters here; stored entries that no longer resolve are legacy
@@ -3175,7 +3065,7 @@ export class Core {
 
 				const promotedTask: Task = {
 					...draft,
-					id: newTaskId,
+					...identity,
 					status: canonicalStatus,
 					// The path must be cleared so the save writes a new file. Left set, the save would take
 					// over the source file, and removing the source afterwards would delete the only copy.
@@ -4116,7 +4006,8 @@ export class Core {
 				if (!draft) return null;
 
 				const config = await this.fs.loadConfig();
-				const newTaskId = await this.generateNextId(EntityType.Task, draft.parentTaskId);
+				const identity = await this.allocateTaskIdentity(draft);
+				await validateDependencies(draft.dependencies ?? [], this, { ...draft, ...identity });
 				const promotedStatus =
 					!draft.status || draft.status.trim().toLowerCase() === "draft"
 						? config?.defaultStatus || FALLBACK_STATUS
@@ -4124,7 +4015,7 @@ export class Core {
 
 				const promotedTask: Task = {
 					...draft,
-					id: newTaskId,
+					...identity,
 					status: promotedStatus,
 					// The path must be cleared so the save writes a new file. Left set, the save would take
 					// over the source file, and removing the source afterwards would delete the only copy.

@@ -1,5 +1,7 @@
 ## Task Creation Guide
 
+正式根任务须用 `--milestone` 指定活动里程碑编号（如 m-0）或唯一名称。每个里程碑独立从 001 分号。子任务须用本地父任务完整编号（如 M0-001），继承父任务的里程碑。历史编号任务可维护，不能作为新任务的父任务。独立草稿可暂缺里程碑，晋升时必须补齐。工作树共享同仓分配锁，独立克隆之间无法互斥，合并前应同步并检查重复编号。
+
 Use this guide when `backlog instructions` or the user indicates that new Backlog tasks are needed.
 
 ### Step 1: Search First
@@ -39,9 +41,9 @@ Ask:
 Use subtasks when the work shares one goal and one subsystem:
 
 ```bash
-backlog task create "Desktop application"
-backlog task create -p {{TASK_ID:10}} "Set up shell"
-backlog task create -p {{TASK_ID:10}} "Wire IPC"
+backlog task create -m m-0 "Desktop application"
+backlog task create -p M0-010 "Set up shell"
+backlog task create -p M0-010 "Wire IPC"
 ```
 
 Use `--parent`/`-p` only with an existing task ID returned by `backlog task create`, `backlog task list`, or `backlog task view`. Do not pass milestone IDs such as `m-0` to `--parent`; assign a task to a milestone with `--milestone`/`-m`.
@@ -49,8 +51,8 @@ Use `--parent`/`-p` only with an existing task ID returned by `backlog task crea
 Use separate tasks with dependencies when work spans independent components:
 
 ```bash
-backlog task create "Add bulk update API"
-backlog task create "Add bulk update UI" --dep {{TASK_ID:21}}
+backlog task create -m m-0 "Add bulk update API"
+backlog task create -m m-0 "Add bulk update UI" --dep {{TASK_ID:21}}
 ```
 
 ### Step 4: Create Tasks
@@ -75,7 +77,7 @@ change before then. The narrow exception is already-started work being created d
 Examples:
 
 ```bash
-backlog task create "Add project search" \
+backlog task create -m m-0 "Add project search" \
   -d "Finding anything means running three separate commands, and matches in the ones you skip are missed silently. One search command covers tasks, docs, and decisions." \
   --ac "Search returns matching tasks by title and description" \
   --ac "Search supports --plain output" \
@@ -86,7 +88,7 @@ Too thin: `-d "Users can search tasks, docs, and decisions from one CLI command.
 so a future agent cannot weigh scope or alternatives.
 
 ```bash
-backlog task create "Add settings docs" \
+backlog task create -m m-0 "Add settings docs" \
   --doc docs/settings.md \
   --ref https://example.com/spec
 ```
@@ -98,7 +100,7 @@ When task text includes Markdown code spans, quote it so the shell passes the ba
 Use single-quoted CLI arguments for values that contain literal backticks:
 
 ```bash
-backlog task create 'Document `backlog init` setup' \
+backlog task create -m m-0 'Document `backlog init` setup' \
   --ac 'Instructions mention `backlog init --defaults` literally'
 ```
 
@@ -121,7 +123,7 @@ Avoid criteria like "Implement helper function" unless the helper itself is the 
 Project-level Definition of Done defaults apply automatically. Add task-specific DoD items only when this task needs extra completion hygiene:
 
 ```bash
-backlog task create "Ship audit export" --dod "Manual export checked with sample data"
+backlog task create -m m-0 "Ship audit export" --dod "Manual export checked with sample data"
 ```
 
 ### After Creation

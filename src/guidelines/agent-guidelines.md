@@ -1,5 +1,7 @@
 # Instructions for the usage of Backlog.md CLI Tool
 
+正式根任务须用 `--milestone` 指定活动里程碑编号（如 m-0）或唯一名称。每个里程碑独立从 001 分号。子任务须用本地父任务完整编号（如 M0-001），继承父任务的里程碑。历史编号任务可维护，不能作为新任务的父任务。独立草稿可暂缺里程碑，晋升时必须补齐。工作树共享同仓分配锁，独立克隆之间无法互斥，合并前应同步并检查重复编号。
+
 ## Backlog.md: Comprehensive Project Management Tool via CLI
 
 ### Assistant Objective
@@ -193,7 +195,7 @@ PR-style summary of what was implemented.
 
 ```bash
 # Example
-backlog task create "Task title" -d "Description" --ac "First criterion" --ac "Second criterion"
+backlog task create -m m-0 "Task title" -d "Description" --ac "First criterion" --ac "Second criterion"
 ```
 
 ### Title (one liner)
@@ -262,7 +264,7 @@ backlog task edit 42 --uncheck-dod 1
 backlog task edit 42 --remove-dod 2
 
 # Create without defaults
-backlog task create "Feature" --no-dod-defaults
+backlog task create -m m-0 "Feature" --no-dod-defaults
 ```
 
 **Key Principles for Good ACs:**
@@ -400,7 +402,7 @@ implementation.
 **IMPORTANT**: Only implement what's in the Acceptance Criteria. If you need to do more, either:
 
 1. Update the AC first: `backlog task edit 42 --ac "New requirement"`
-2. Or create a new follow up task: `backlog task create "Additional feature"`
+2. Or create a new follow up task: `backlog task create -m m-0 "Additional feature"`
 
 ---
 
@@ -523,16 +525,16 @@ backlog search --modified-file src/server/api.ts --plain
 
 | Action           | Command                                                                             |
 |------------------|-------------------------------------------------------------------------------------|
-| Create task      | `backlog task create "Title"`                                                       |
-| With description | `backlog task create "Title" -d "Description"`                                      |
-| With AC          | `backlog task create "Title" --ac "Criterion 1" --ac "Criterion 2"`                 |
-| With final summary | `backlog task create "Title" --final-summary "PR-style summary"`                 |
-| With references  | `backlog task create "Title" --ref src/api.ts --ref https://github.com/issue/123`   |
-| With documentation | `backlog task create "Title" --doc https://design-docs.example.com`               |
-| With modified files | `backlog task create "Title" --modified-file src/api.ts --modified-file src/ui.ts` |
-| With all options | `backlog task create "Title" -d "Desc" -a @sara -s "To Do" -l auth --priority high --ref src/api.ts --doc docs/spec.md --modified-file src/api.ts` |
+| Create task      | `backlog task create -m m-0 "Title"`                                                       |
+| With description | `backlog task create -m m-0 "Title" -d "Description"`                                      |
+| With AC          | `backlog task create -m m-0 "Title" --ac "Criterion 1" --ac "Criterion 2"`                 |
+| With final summary | `backlog task create -m m-0 "Title" --final-summary "PR-style summary"`                 |
+| With references  | `backlog task create -m m-0 "Title" --ref src/api.ts --ref https://github.com/issue/123`   |
+| With documentation | `backlog task create -m m-0 "Title" --doc https://design-docs.example.com`               |
+| With modified files | `backlog task create -m m-0 "Title" --modified-file src/api.ts --modified-file src/ui.ts` |
+| With all options | `backlog task create -m m-0 "Title" -d "Desc" -a @sara -s "To Do" -l auth --priority high --ref src/api.ts --doc docs/spec.md --modified-file src/api.ts` |
 | Create draft     | `backlog task create "Title" --draft`                                               |
-| Create subtask   | `backlog task create "Title" -p 42`                                                 |
+| Create subtask   | `backlog task create "Title" -p M0-010`                                                 |
 
 ### Task Modification
 
@@ -647,7 +649,7 @@ When a task title, description, acceptance criterion, note, comment, or summary 
 Prefer single-quoted CLI arguments for values that contain literal backticks:
 
 ```bash
-backlog task create 'Document `backlog init` setup' \
+backlog task create -m m-0 'Document `backlog init` setup' \
   --ac 'Instructions mention `backlog init --defaults` literally'
 ```
 

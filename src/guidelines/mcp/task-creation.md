@@ -1,5 +1,7 @@
 ## Task Creation Guide
 
+正式根任务须用 `milestone` 指定活动里程碑编号（如 m-0）或唯一名称。每个里程碑独立从 001 分号。子任务须用本地父任务完整编号（如 M0-001），继承父任务的里程碑。历史编号任务可维护，不能作为新任务的父任务。独立草稿可暂缺里程碑，晋升时必须补齐。工作树共享同仓分配锁，独立克隆之间无法互斥，合并前应同步并检查重复编号。
+
 This guide provides detailed instructions for creating well-structured tasks. You should already know WHEN to create tasks (from the overview).
 
 ### Step 1: Search for existing work
