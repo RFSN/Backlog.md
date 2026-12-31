@@ -206,6 +206,7 @@ export function generateTaskCreateSchema(config: BacklogConfig): JsonSchema {
 					"Optional assignees. When omitted, the project's configured defaultAssignee applies; pass an empty array to leave the task unassigned.",
 			},
 			dependencies: {
+				description: "新建正式任务或晋升草稿时必填。填写硬前置任务完整编号，空数组表示确认无前置。",
 				type: "array",
 				items: {
 					type: "string",
@@ -326,6 +327,7 @@ export function generateTaskEditSchema(config: BacklogConfig): JsonSchema {
 				description: "Replace all assignees. Pass an empty array to clear them.",
 			},
 			dependencies: {
+				description: "新建正式任务或晋升草稿时必填。填写硬前置任务完整编号，空数组表示确认无前置。",
 				type: "array",
 				items: {
 					type: "string",

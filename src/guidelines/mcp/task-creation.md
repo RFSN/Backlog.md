@@ -2,6 +2,8 @@
 
 正式根任务须用 `milestone` 指定活动里程碑编号（如 m-0）或唯一名称。每个里程碑独立从 001 分号。子任务须用本地父任务完整编号（如 M0-001），继承父任务的里程碑。历史编号任务可维护，不能作为新任务的父任务。独立草稿可暂缺里程碑，晋升时必须补齐。工作树共享同仓分配锁，独立克隆之间无法互斥，合并前应同步并检查重复编号。
 
+正式任务创建和草稿晋升须提供 `dependencies` 数组。用完整任务编号列出硬前置任务，无前置时传入 `[]`。验收条件和发布授权不属于硬前置。进行中和完成状态要求所有硬前置任务达到配置的最终状态，包括归档任务。完成后返回新增就绪待办，不自动开工或发布。
+
 This guide provides detailed instructions for creating well-structured tasks. You should already know WHEN to create tasks (from the overview).
 
 ### Step 1: Search for existing work

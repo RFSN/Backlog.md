@@ -7,6 +7,7 @@ import type { ContentStore } from "../core/content-store.ts";
 import { initializeProject } from "../core/init.ts";
 import type { SearchService } from "../core/search-service.ts";
 import { getTaskStatistics } from "../core/statistics.ts";
+import { DependencyError } from "../core/task-dependencies.ts";
 import { loadTaskDetail } from "../core/task-detail.ts";
 import { isCreateLockError, isTaskLockError } from "../file-system/operations.ts";
 import { BacklogToolError } from "../mcp/errors/mcp-errors.ts";
@@ -470,7 +471,8 @@ export class BacklogServer {
 						GET: async () => await this.handleListDrafts(),
 					},
 					"/api/drafts/:id/promote": {
-						POST: async (req: Request & { params: { id: string } }) => await this.handlePromoteDraft(req.params.id),
+						POST: async (req: Request & { params: { id: string } }) =>
+							await this.handlePromoteDraft(req.params.id, req),
 					},
 					"/api/milestones": {
 						GET: async () => await this.handleListMilestones(),
@@ -1133,7 +1135,9 @@ export class BacklogServer {
 			updateInput.assignee = updates.assignee;
 		}
 
-		if ("dependencies" in updates && Array.isArray(updates.dependencies)) {
+		if ("dependencies" in updates) {
+			if (!Array.isArray(updates.dependencies))
+				return Response.json({ error: "硬前置任务须为数组。" }, { status: 400 });
 			updateInput.dependencies = updates.dependencies;
 		}
 
@@ -1566,21 +1570,26 @@ export class BacklogServer {
 		}
 	}
 
-	private async handlePromoteDraft(draftId: string): Promise<Response> {
+	private async handlePromoteDraft(draftId: string, req: Request): Promise<Response> {
 		try {
-			const success = await this.core.promoteDraft(draftId);
+			const payload = await req.json().catch(() => null);
+			let newlyReadyTaskIds: string[] | undefined;
+			const success = await this.core.promoteDraft(draftId, undefined, payload?.dependencies, (task) => {
+				newlyReadyTaskIds = task.newlyReadyTaskIds;
+			});
 			if (!success) {
 				return Response.json({ error: "Draft not found" }, { status: 404 });
 			}
-			return Response.json({ success: true });
+			return Response.json({ success: true, newlyReadyTaskIds });
 		} catch (error) {
 			if (error instanceof TaskMilestoneError)
 				return Response.json({ error: error.promotionHint(draftId) }, { status: 400 });
+			if (error instanceof DependencyError) return Response.json({ error: error.message }, { status: 400 });
 			console.error("Error promoting draft:", error);
 			if (isCreateLockError(error) || isAmbiguousIdError(error) || isTaskLockError(error)) {
 				return Response.json({ error: error.message }, { status: 409 });
 			}
-			return Response.json({ error: "Failed to promote draft" }, { status: 500 });
+			return Response.json({ error: "草稿晋升失败" }, { status: 500 });
 		}
 	}
 
@@ -1846,7 +1855,8 @@ export class BacklogServer {
 			}
 			// Cross-branch and validation errors are client errors (400), not server errors (500)
 			const isCrossBranchError = message.includes("exists in branch");
-			const isValidationError = message.includes("not found") || message.includes("Missing required");
+			const isValidationError =
+				error instanceof DependencyError || message.includes("not found") || message.includes("Missing required");
 			const status = isCrossBranchError || isValidationError ? 400 : 500;
 			if (status === 500) {
 				console.error("Error reordering task:", error);
@@ -1883,7 +1893,7 @@ export class BacklogServer {
 			return Response.json({ success: failures.length === 0, tasks: movedTasks, changedTasks, failures });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Failed to move tasks";
-			const isValidationError = message.includes("required");
+			const isValidationError = error instanceof DependencyError || message.includes("required");
 			if (!isValidationError) {
 				console.error("Error moving tasks:", error);
 			}

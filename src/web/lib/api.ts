@@ -216,7 +216,13 @@ export class ApiClient {
 	// Helper method for JSON responses
 	private async fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> {
 		const response = await this.fetchWithRetry(url, options);
-		return response.json();
+		const result = await response.json();
+		if (options.method && typeof window !== "undefined") {
+			const ids: string[] =
+				result?.newlyReadyTaskIds ?? result?.changedTasks?.flatMap((task: Task) => task.newlyReadyTaskIds ?? []) ?? [];
+			if (ids.length) window.alert(`新增就绪待办：${ids.join(", ")}`);
+		}
+		return result;
 	}
 	async fetchTasks(options?: {
 		status?: string;

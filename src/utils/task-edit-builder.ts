@@ -98,7 +98,7 @@ export function buildTaskUpdateInput(args: TaskEditArgs): TaskUpdateInput {
 		updateInput.assignee = assignee;
 	}
 
-	const dependencies = sanitizeClearableStringArray(args.dependencies);
+	const dependencies = args.dependencies;
 	if (dependencies) {
 		updateInput.dependencies = dependencies;
 	}

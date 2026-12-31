@@ -1,4 +1,5 @@
-import { mkdir, rename as moveFile, readFile, unlink } from "node:fs/promises";
+import { chmod, mkdir, rename as moveFile, readFile, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DEFAULT_DIRECTORIES, DEFAULT_STATUSES, FALLBACK_STATUS } from "../constants/index.ts";
 import {
@@ -117,6 +118,7 @@ import {
 	resolveOrdinalConflicts,
 } from "./reorder.ts";
 import { SearchService } from "./search-service.ts";
+import { checkTaskWrites, dependencyIds } from "./task-dependencies.ts";
 import { TaskIdentityIndex, type TaskIdentityRecord } from "./task-identity-index.ts";
 import {
 	BranchTaskLoader,
@@ -160,6 +162,7 @@ interface CreatedTaskWrite {
 interface CreatedTaskRollbackResult {
 	indexRestored: boolean;
 	workingPathRestored: boolean;
+	references?: string[];
 }
 
 const REMOTE_REF_REFRESH_INTERVAL_MS = 60_000;
@@ -1995,7 +1998,7 @@ export class Core {
 		}
 	}
 
-	private async rollbackCreatedTask(write: CreatedTaskWrite): Promise<CreatedTaskRollbackResult> {
+	private async rollbackCreatedTask(write: CreatedTaskWrite, taskId?: string): Promise<CreatedTaskRollbackResult> {
 		let indexRestored = true;
 		if (write.generatedIndexEntries) {
 			indexRestored = await this.git.restoreIndexEntriesIfMatches(
@@ -2005,23 +2008,20 @@ export class Core {
 			);
 		}
 
-		// A create adds one new file and touches no other, so undoing it means removing that file.
-		// A file that no longer holds what the create wrote is left for the user.
+		const references = taskId
+			? vacatedIdCleanupTargets(await this.collectVacatedIdCleanup(taskId)).map((record) => record.id)
+			: [];
 		const currentContent = await this.readFileIfPresent(write.filePath);
 		const stillOwnsCreatedPath = currentContent?.equals(write.createdContent) ?? false;
 		let workingPathRestored = false;
 		if (currentContent === null) {
 			workingPathRestored = true;
-		} else if (stillOwnsCreatedPath && indexRestored) {
+		} else if (stillOwnsCreatedPath && indexRestored && references.length === 0) {
 			await unlink(write.filePath);
 			workingPathRestored = true;
 		}
 
-		if (this.contentStore) {
-			await this.contentStore.refreshTasks();
-		}
-
-		return { indexRestored, workingPathRestored };
+		return { indexRestored, workingPathRestored, references };
 	}
 
 	async createTaskFromInput(input: TaskCreateInput, autoCommit?: boolean): Promise<{ task: Task; filePath?: string }> {
@@ -2038,7 +2038,9 @@ export class Core {
 
 		const normalizedLabels = normalizeStringList(input.labels) ?? [];
 		const normalizedAssignees = normalizeStringList(input.assignee) ?? [];
-		const normalizedDependencies = parseDelimitedStringList(input.dependencies) ?? [];
+		const normalizedDependencies = isDraft
+			? (parseDelimitedStringList(input.dependencies) ?? [])
+			: dependencyIds(input.dependencies);
 		const normalizedReferences = normalizeStringList(input.references) ?? [];
 		const normalizedDocumentation = normalizeStringList(input.documentation) ?? [];
 		const normalizedModifiedFiles = normalizeStringList(input.modifiedFiles) ?? [];
@@ -2079,7 +2081,9 @@ export class Core {
 			add: input.definitionOfDoneAdd,
 			disableDefaults: input.disableDefinitionOfDoneDefaults,
 		});
-		const resolvedStatus = isDraft ? "Draft" : status || config?.defaultStatus || FALLBACK_STATUS;
+		const resolvedStatus = isDraft
+			? "Draft"
+			: status || config?.defaultStatus || config?.statuses?.[0] || FALLBACK_STATUS;
 		// An absent assignee means "no opinion" and takes the configured default; an explicit
 		// assignee replaces it entirely, and an explicit empty list means "unassigned".
 		const resolvedAssignees =
@@ -2103,19 +2107,17 @@ export class Core {
 			// Validated inside the create lock, against the allocated identity: a record can hold a
 			// dangling dependency on exactly this not-yet-existing ID, so materializing it with a
 			// dependency pointing back would store a cycle that no later edit could have created.
-			const { valid: validDependencies, invalid: invalidDependencies } = await validateDependencies(
-				normalizedDependencies,
-				this,
-				{
-					id,
-					title: input.title.trim(),
-					status: resolvedStatus,
-					assignee: [],
-					createdDate,
-					labels: [],
-					dependencies: [],
-				},
-			);
+			const { valid: validDependencies, invalid: invalidDependencies } = !isDraft
+				? { valid: normalizedDependencies, invalid: [] }
+				: await validateDependencies(normalizedDependencies, this, {
+						id,
+						title: input.title.trim(),
+						status: resolvedStatus,
+						assignee: [],
+						createdDate,
+						labels: [],
+						dependencies: [],
+					});
 			if (invalidDependencies.length > 0) {
 				throw formatMissingDependenciesError(invalidDependencies);
 			}
@@ -2152,8 +2154,9 @@ export class Core {
 	}
 
 	private async persistCreatedTask(isDraft: boolean, autoCommitEnabled: boolean, prepare: () => Promise<Task>) {
-		const { task, write } = await this.withCreateLock(async () => {
+		const { task, write, readiness } = await this.withCreateLock(async () => {
 			const task = await prepare();
+			const readiness = isDraft ? undefined : await checkTaskWrites(this.fs, [task], "create");
 			const targetPath = await this.fs.getTaskWritePath(task, isDraft);
 			const previousIndexEntries = autoCommitEnabled ? await this.git.getIndexEntries(targetPath) : undefined;
 			const filePath = await this.writePreparedTask(task, isDraft);
@@ -2165,17 +2168,27 @@ export class Core {
 			};
 			return {
 				task,
+				readiness,
 				write,
 			};
 		});
 
 		try {
 			const savedTask = await this.finalizeCreatedTask(task, write.filePath, isDraft, autoCommitEnabled, write);
-			return { task: savedTask ?? task, filePath: write.filePath };
+			const result = savedTask ?? task;
+			return {
+				task: readiness?.ids ? { ...result, newlyReadyTaskIds: readiness.ids } : result,
+				filePath: write.filePath,
+			};
 		} catch (error) {
 			let rollback: CreatedTaskRollbackResult;
 			try {
-				rollback = await this.rollbackCreatedTask(write);
+				rollback = isDraft
+					? await this.rollbackCreatedTask(write)
+					: await this.fs.withTaskLock({ id: task.id, filePath: write.filePath }, () =>
+							this.withCreateLock(() => this.rollbackCreatedTask(write, task.id)),
+						);
+				await this.contentStore?.refreshTasks();
 			} catch (rollbackError) {
 				const message = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
 				throw new Error(`Task creation failed and cleanup also failed: ${message}`, { cause: error });
@@ -2187,6 +2200,11 @@ export class Core {
 						{ cause: error },
 					);
 				}
+				if (rollback.references?.length)
+					throw new Error(
+						`自动提交失败，${rollback.references.join(", ")} 已引用 ${task.id}，已保留任务文件 ${write.filePath}。请核对后手动提交。`,
+						{ cause: error },
+					);
 				throw new Error(
 					`Task creation failed, and cleanup could not safely remove the changed file at ${write.filePath}. Your changes were preserved. Review or remove the preserved file before retrying because ${task.id} remains in use.`,
 					{ cause: error },
@@ -2215,42 +2233,29 @@ export class Core {
 	async createTask(task: Task, autoCommit?: boolean): Promise<string> {
 		const { filePath } = await this.persistCreatedTask(false, await this.shouldAutoCommit(autoCommit), async () => {
 			const identity = await this.allocateTaskIdentity(task);
-			const status = task.status || (await this.fs.loadConfig())?.defaultStatus || FALLBACK_STATUS;
+			const config = await this.fs.loadConfig();
+			const status = task.status || config?.defaultStatus || config?.statuses?.[0] || FALLBACK_STATUS;
 			const record = { ...task, ...identity, status, filePath: undefined };
-			const { invalid } = await validateDependencies(record.dependencies ?? [], this, record);
-			if (invalid.length) throw formatMissingDependenciesError(invalid);
 			return record;
 		});
 		return filePath;
 	}
 
-	/**
-	 * The stored board record a write is about to replace. An archived task throws. An ID the loaded
-	 * store cannot settle (it is unknown or ambiguous there, or no store is loaded) is resolved
-	 * against the working copy, where a collision throws and null means no record claims the ID.
-	 *
-	 * Unlike `loadTaskForMutation`, this never initializes or refreshes the store: it runs inside the
-	 * task lock and once per task in bulk writes, so it only reads what is already loaded.
-	 */
-	private async loadStoredTaskForWrite(taskId: string): Promise<Task | null> {
-		if (this.contentStore?.isInitialized()) {
-			const resolution = this.contentStore.resolveTaskForMutation(taskId);
-			if (resolution.status === "archived") throw new TaskArchivedError(resolution.taskId);
-			if (resolution.status === "found") return resolution.task;
-		}
-		return await this.loadWorkingCopyTask(taskId, true);
+	async updateTask(task: Task, autoCommit?: boolean): Promise<string> {
+		const original = await this.loadWorkingCopyTask(task.id, true);
+		if (!original) throw Error(`Task not found: ${task.id}`);
+		return this.fs.withTaskLock(original, async () => {
+			const current = await this.loadWorkingCopyTask(task.id, true);
+			if (!current || !stringArraysEqual(current.dependencies, task.dependencies)) throw newTaskLockError(task.id);
+			return this.writeTask(task, autoCommit);
+		});
 	}
 
-	/**
-	 * Write a task that lives on the board. The check is made against the stored record, not the
-	 * object the caller holds, so an archived task cannot be written through this method either.
-	 */
-	async updateTask(task: Task, autoCommit?: boolean): Promise<string> {
+	private async writeTask(task: Task, autoCommit?: boolean, bulkOriginal?: Task) {
 		normalizeAssignee(task);
-
-		// The stored record also tells whether the status changed, for the status callback.
-		const originalTask = await this.loadStoredTaskForWrite(task.id);
-		const oldStatus = originalTask?.status ?? "";
+		const originalTask = bulkOriginal ?? (await this.loadWorkingCopyTask(task.id, true));
+		if (!originalTask) throw Error(`Task not found: ${task.id}`);
+		const oldStatus = originalTask.status;
 		const newStatus = task.status ?? "";
 		const statusChanged = oldStatus !== newStatus;
 
@@ -2262,8 +2267,15 @@ export class Core {
 			delete task.updatedDate;
 		}
 
-		const filePath = await this.fs.saveTask(task);
-		// Keep any in-process ContentStore in sync for immediate UI/search freshness.
+		delete task.newlyReadyTaskIds;
+		const filePath = bulkOriginal
+			? await this.fs.saveTask(task)
+			: await this.withCreateLock(async () => {
+					const readiness = await checkTaskWrites(this.fs, [task], "edit");
+					const path = await this.fs.saveTask(task);
+					if (readiness.ids) task.newlyReadyTaskIds = readiness.ids;
+					return path;
+				});
 
 		if (await this.shouldAutoCommit(autoCommit)) {
 			// 改了里程碑的任务换了子目录，旧路径的删除要一并提交。
@@ -2277,7 +2289,7 @@ export class Core {
 		}
 
 		// Fire status change callback if status changed
-		if (statusChanged) {
+		if (statusChanged && !bulkOriginal) {
 			await this.executeStatusChangeCallback(task, oldStatus, newStatus);
 		}
 
@@ -2461,9 +2473,15 @@ export class Core {
 		const resolveDependencies = async (): Promise<void> => {
 			let currentDependencies = [...(task.dependencies ?? [])];
 
-			if (input.dependencies !== undefined) {
-				const normalized = parseDelimitedStringList(input.dependencies) ?? [];
-				const { valid, invalid } = await validateDependencies(normalized, this, task);
+			if (
+				input.dependencies !== undefined &&
+				(!Array.isArray(input.dependencies) || !stringArraysEqual(input.dependencies, currentDependencies))
+			) {
+				const normalized = dependencyIds(input.dependencies);
+				const { valid, invalid } =
+					task.status === "Draft"
+						? await validateDependencies(normalized, this, task)
+						: { valid: normalized, invalid: [] };
 				if (invalid.length > 0) {
 					throw formatMissingDependenciesError(invalid);
 				}
@@ -2474,8 +2492,11 @@ export class Core {
 			}
 
 			if (input.addDependencies && input.addDependencies.length > 0) {
-				const additions = parseDelimitedStringList(input.addDependencies) ?? [];
-				const { valid, invalid } = await validateDependencies(additions, this, task);
+				const additions = dependencyIds(input.addDependencies);
+				const { valid, invalid } =
+					task.status === "Draft"
+						? await validateDependencies(additions, this, task)
+						: { valid: additions, invalid: [] };
 				if (invalid.length > 0) {
 					throw formatMissingDependenciesError(invalid);
 				}
@@ -2923,7 +2944,7 @@ export class Core {
 		// whenever one writer releases before the next acquires: the second would then apply
 		// its changes to a snapshot taken before the first wrote.
 		return await this.fs.withTaskLock(task, async () => {
-			const current = await this.loadTaskForMutation(taskId, options);
+			const current = await this.loadWorkingCopyTask(taskId, true);
 			if (!current) {
 				throw new Error(`Task not found: ${taskId}`);
 			}
@@ -2936,7 +2957,7 @@ export class Core {
 				return current;
 			}
 
-			await this.updateTask(current, autoCommit);
+			await this.writeTask(current, autoCommit);
 			return current;
 		});
 	}
@@ -3046,26 +3067,26 @@ export class Core {
 			const draft = current.task;
 			draft.id = reference.canonicalId;
 
-			const { mutated } = await this.applyTaskUpdateInput(draft, { ...input, status: undefined }, async (status) => {
-				if (status.trim().toLowerCase() !== "draft") {
-					throw new Error("Drafts must use status Draft.");
-				}
-				return "Draft";
-			});
+			const { mutated } = await this.applyTaskUpdateInput(
+				draft,
+				{ ...input, dependencies: undefined, status: undefined },
+				async (status) => {
+					if (status.trim().toLowerCase() !== "draft") {
+						throw new Error("Drafts must use status Draft.");
+					}
+					return "Draft";
+				},
+			);
 
-			const { promotedTask, savedPath } = await this.withCreateLock(async () => {
+			const { promotedTask, savedPath, readiness } = await this.withCreateLock(async () => {
 				const identity = await this.allocateTaskIdentity({ ...draft, milestone: input.milestone ?? draft.milestone });
-				const newTaskId = identity.id;
-				// Same guard as creation: a stored dangling reference can name exactly this allocated
-				// ID, so the record's dependencies are re-validated against its final identity. Only
-				// the self/cycle guard matters here; stored entries that no longer resolve are legacy
-				// defects doctor reports, so the stored list itself is written unchanged.
-				await validateDependencies(draft.dependencies ?? [], this, { ...draft, id: newTaskId });
+				const dependencies = dependencyIds(input.dependencies);
 				const draftPath = current.filePath;
 
 				const promotedTask: Task = {
 					...draft,
 					...identity,
+					dependencies,
 					status: canonicalStatus,
 					// The path must be cleared so the save writes a new file. Left set, the save would take
 					// over the source file, and removing the source afterwards would delete the only copy.
@@ -3076,13 +3097,14 @@ export class Core {
 				};
 
 				normalizeAssignee(promotedTask);
+				const readiness = await checkTaskWrites(this.fs, [promotedTask], "create");
 				const savedPath = await this.fs.saveTask(promotedTask);
 
 				if (draftPath) {
 					await unlink(draftPath);
 				}
 
-				return { promotedTask, savedPath };
+				return { promotedTask, savedPath, readiness };
 			});
 
 			const savedTask = await this.fs.loadTask(promotedTask.id);
@@ -3098,7 +3120,8 @@ export class Core {
 				);
 			}
 
-			return savedTask ?? { ...promotedTask, filePath: savedPath };
+			const result = savedTask ?? { ...promotedTask, filePath: savedPath };
+			return readiness?.ids ? { ...result, newlyReadyTaskIds: readiness.ids } : result;
 		});
 	}
 
@@ -3235,13 +3258,16 @@ export class Core {
 		return await this.updateTaskFromInput(taskId, input, autoCommit, options);
 	}
 
-	private async writeTasksBulk(tasks: Task[]): Promise<{ filePaths: string[]; movedFromPaths: string[] }> {
+	private async writeTasksBulk(
+		tasks: Task[],
+		originals: Map<string, Task>,
+	): Promise<{ filePaths: string[]; movedFromPaths: string[] }> {
 		for (const task of tasks) assertTaskMilestone(task.id, task.milestone);
 		const filePaths: string[] = [];
 		const movedFromPaths: string[] = [];
 		const updateAll = async () => {
 			for (const task of tasks) {
-				const filePath = await this.updateTask(task, false);
+				const filePath = await this.writeTask(task, false, originals.get(task.id));
 				filePaths.push(filePath);
 				if (task.filePath && task.filePath !== filePath) movedFromPaths.push(task.filePath);
 				// Keep an in-process ContentStore serving what was just written: without this the
@@ -3254,13 +3280,25 @@ export class Core {
 		return { filePaths, movedFromPaths };
 	}
 
-	async updateTasksBulk(tasks: Task[], commitMessage?: string, autoCommit?: boolean): Promise<void> {
-		const { filePaths, movedFromPaths } = await this.fs.withTaskLocks(
-			tasks,
-			async () => await this.writeTasksBulk(tasks),
+	async updateTasksBulk(
+		tasks: Task[],
+		commitMessage?: string,
+		autoCommit?: boolean,
+		snapshot?: ReadonlyMap<string, Task>,
+	): Promise<void> {
+		const { filePaths, movedFromPaths, originals } = await this.fs.withTaskLocks(tasks, () =>
+			this.withCreateLock(async () => {
+				const readiness = await checkTaskWrites(this.fs, tasks, snapshot ?? "ordinal");
+				const result = await this.writeTasksBulk(tasks, readiness.originals);
+				if (readiness.completed) readiness.completed.newlyReadyTaskIds = readiness.ids;
+				return { ...result, originals: readiness.originals };
+			}),
 		);
 
-		// Commit all changes at once if auto-commit is enabled
+		for (const task of tasks) {
+			const old = originals.get(task.id);
+			if (old && old.status !== task.status) await this.executeStatusChangeCallback(task, old.status, task.status);
+		}
 		if (await this.shouldAutoCommit(autoCommit)) {
 			if (filePaths.length > 0) {
 				await this.git.addFiles(filePaths);
@@ -3423,6 +3461,7 @@ export class Core {
 				changedTasks,
 				params.commitMessage ?? `Reorder tasks in ${targetStatus}`,
 				params.autoCommit,
+				originalMap,
 			);
 		}
 
@@ -3490,6 +3529,7 @@ export class Core {
 
 		let movedTasks: Task[];
 		let changedTasks: Task[];
+		const originalMap = new Map(tasksToMove.map((task) => [task.id, task]));
 
 		if (params.orderedTaskIds) {
 			// The caller names the target column's final order, so the moved tasks land exactly where
@@ -3564,10 +3604,7 @@ export class Core {
 				updatesMap.set(update.id, update);
 			}
 
-			const originalMap = new Map([
-				...rows.map(({ task }) => [task.id, task] as const),
-				...tasksToMove.map((task) => [task.id, task] as const),
-			]);
+			for (const { task } of rows) originalMap.set(task.id, task);
 			movedTasks = tasksToMove.map((task) => updatesMap.get(task.id) ?? applyMove(task));
 			changedTasks = Array.from(updatesMap.values()).filter((task) => {
 				const original = originalMap.get(task.id);
@@ -3603,12 +3640,11 @@ export class Core {
 					task.ordinal === undefined || Number.isFinite(task.ordinal) ? task : { ...task, ordinal: undefined };
 				const inTargetLane = (task: Task): boolean =>
 					!hasTargetMilestone || (task.milestone?.trim() || "") === (normalizedTargetMilestone ?? "");
-				const columnTasks = sortByOrdinal(
-					store
-						.getTasks({ status: targetStatus })
-						.filter((task) => (stayingIds.has(task.id) ? true : !movedIds.has(task.id) && inTargetLane(task)))
-						.map(sanitizeOrdinal),
-				);
+				const column = store
+					.getTasks({ status: targetStatus })
+					.filter((task) => stayingIds.has(task.id) || (!movedIds.has(task.id) && inTargetLane(task)));
+				for (const task of column) if (!originalMap.has(task.id)) originalMap.set(task.id, task);
+				const columnTasks = sortByOrdinal(column.map(sanitizeOrdinal));
 				const tasksInOrder: Task[] = [
 					...columnTasks.map((task) => (stayingIds.has(task.id) ? applyMove(task) : task)),
 					...arriving.map((task) => ({ ...applyMove(task), ordinal: undefined })),
@@ -3619,10 +3655,6 @@ export class Core {
 					updatesMap.set(update.id, update);
 				}
 
-				const originalMap = new Map([
-					...store.getTasks({ status: targetStatus }).map((task) => [task.id, task] as const),
-					...tasksToMove.map((task) => [task.id, task] as const),
-				]);
 				movedTasks = tasksToMove.map((task) => updatesMap.get(task.id) ?? applyMove(task));
 				changedTasks = Array.from(updatesMap.values()).filter((task) => {
 					const original = originalMap.get(task.id);
@@ -3645,6 +3677,7 @@ export class Core {
 				changedTasks,
 				params.commitMessage ?? `Move ${changedTasks.length} tasks to ${targetStatus}`,
 				params.autoCommit,
+				originalMap,
 			);
 		}
 
@@ -3986,64 +4019,24 @@ export class Core {
 		return moved !== null;
 	}
 
-	async promoteDraft(draftId: string, autoCommit?: boolean): Promise<boolean> {
-		// Whole-file operation: filename binding decides which file is promoted, so resolution
-		// goes through the file resolver and frontmatter equivalence is not required.
-		const sourcePath = await this.fs.resolveDraftFilePath(draftId);
-		if (!sourcePath) return false;
-		const canonicalId = extractDraftIdFromFilename(basename(sourcePath));
+	async promoteDraft(
+		draftId: string,
+		autoCommit?: boolean,
+		dependencies?: string[],
+		onPromoted?: (task: Task) => void,
+	): Promise<boolean> {
+		const filePath = await this.fs.resolveDraftFilePath(draftId);
+		if (!filePath) return false;
+		const canonicalId = extractDraftIdFromFilename(basename(filePath));
 		if (!canonicalId) return false;
-
-		// Hold the draft lock across the read-unlink span so a concurrent edit cannot be omitted
-		// from the promoted task or leave both records on disk. Draft lock first, create lock
-		// second: nothing acquires them in the opposite order, so this cannot deadlock.
-		// "false" means there is no draft to promote: no file, or a file that cannot be read as a
-		// draft. Every other failure, such as a write that is refused because the new task's path is
-		// taken, reaches the caller with its own message.
-		return await this.fs.withDraftLock({ filePath: sourcePath, canonicalId }, async () => {
-			const moved = await this.withCreateLock(async () => {
-				const draft = await this.fs.loadDraftFromFile(sourcePath);
-				if (!draft) return null;
-
-				const config = await this.fs.loadConfig();
-				const identity = await this.allocateTaskIdentity(draft);
-				await validateDependencies(draft.dependencies ?? [], this, { ...draft, ...identity });
-				const promotedStatus =
-					!draft.status || draft.status.trim().toLowerCase() === "draft"
-						? config?.defaultStatus || FALLBACK_STATUS
-						: draft.status;
-
-				const promotedTask: Task = {
-					...draft,
-					...identity,
-					status: promotedStatus,
-					// The path must be cleared so the save writes a new file. Left set, the save would take
-					// over the source file, and removing the source afterwards would delete the only copy.
-					filePath: undefined,
-				};
-
-				normalizeAssignee(promotedTask);
-				const savedPath = await this.fs.saveTask(promotedTask);
-				await unlink(sourcePath);
-
-				const savedTask = await this.fs.loadTask(promotedTask.id);
-				if (this.contentStore && savedTask) {
-					this.contentStore.upsertTask(savedTask);
-				}
-
-				return { previousPath: sourcePath, savedPath };
-			});
-
-			if (moved && (await this.shouldAutoCommit(autoCommit))) {
-				await this.commitWrittenFile(
-					`backlog: Promote draft ${normalizeId(draftId, "draft")}`,
-					[moved.previousPath],
-					moved.savedPath,
-				);
-			}
-
-			return moved !== null;
-		});
+		const config = await this.fs.loadConfig();
+		const promoted = await this.promoteDraftWithUpdates(
+			{ filePath, canonicalId },
+			{ status: config?.defaultStatus || config?.statuses?.[0] || FALLBACK_STATUS, dependencies },
+			autoCommit,
+		);
+		onPromoted?.(promoted);
+		return true;
 	}
 
 	async demoteTask(taskId: string, autoCommit?: boolean, options: TaskReadOptions = {}): Promise<VacatedTaskResult> {
@@ -4772,19 +4765,6 @@ export class Core {
 		if (!filePath) {
 			return { changed: false, task: editableTask, reason: "not_found" };
 		}
-		// Re-reading through the validation authority keeps the editor session honest. Parse or
-		// read failures and genuine identity conflicts are reported as distinct outcomes. The
-		// known on-disk path is attached to reloaded tasks so contentStore publication works.
-		const reloadTaskAfterEdit = async (path: string): Promise<{ task: Task } | { failure: "unreadable" }> => {
-			try {
-				const content = await Bun.file(path).text();
-				const reparsed = normalizeTaskIdentity(parseTask(content));
-				return { task: { ...reparsed, filePath: path } };
-			} catch {
-				return { failure: "unreadable" };
-			}
-		};
-
 		let beforeContent: string;
 		try {
 			beforeContent = await Bun.file(filePath).text();
@@ -4792,6 +4772,52 @@ export class Core {
 			return { changed: false, task: editableTask, reason: "not_found" };
 		}
 
+		if (taskFilePath) {
+			const recovery = join(tmpdir(), `backlog-${crypto.randomUUID()}.md`);
+			await writeFile(recovery, beforeContent, { flag: "wx", mode: 0o600 });
+			let keep = false;
+			try {
+				const opened = await this.openEditor(recovery, screen);
+				const edited = await readFile(recovery, "utf8");
+				if (edited === beforeContent)
+					return opened
+						? { changed: false, task: editableTask }
+						: { changed: false, task: editableTask, reason: "editor_failed" };
+				if (!opened) throw Error("编辑器异常退出。");
+				const content = upsertTaskUpdatedDate(edited, new Date().toISOString().slice(0, 16).replace("T", " "));
+				const raw = parseFrontmatter(content).data.dependencies;
+				if (raw !== undefined && !Array.isArray(raw)) throw Error("硬前置任务须为数组。");
+				const task = { ...normalizeTaskIdentity(parseTask(content)), filePath };
+				if (task.id !== editableTask.id) throw Error("任务编号与原文件不一致。");
+				assertTaskMilestone(task.id, task.milestone);
+				return await this.fs.withTaskLock(task, () =>
+					this.withCreateLock(async () => {
+						if ((await Bun.file(filePath).text()) !== beforeContent) throw newTaskLockError(task.id);
+						const readiness = await checkTaskWrites(this.fs, [task], "edit");
+						const staging = join(dirname(filePath), `.${crypto.randomUUID()}.edit`);
+						try {
+							await writeFile(staging, content, { flag: "wx", mode: 0o600 });
+							await chmod(staging, (await Bun.file(filePath).stat()).mode & 0o777);
+							await moveFile(staging, filePath);
+						} finally {
+							await unlink(staging).catch((error: NodeJS.ErrnoException) => {
+								if (error.code !== "ENOENT") throw error;
+							});
+						}
+						this.contentStore?.upsertTask(task);
+						return { changed: true, task: readiness.ids ? { ...task, newlyReadyTaskIds: readiness.ids } : task };
+					}),
+				);
+			} catch (error) {
+				keep = true;
+				await chmod(recovery, 0o600);
+				throw new Error(`恢复副本：${recovery}\n${error instanceof Error ? error.message : String(error)}`, {
+					cause: error,
+				});
+			} finally {
+				if (!keep) await unlink(recovery);
+			}
+		}
 		const opened = await this.openEditor(filePath, screen);
 		if (!opened) {
 			return { changed: false, task: editableTask, reason: "editor_failed" };
@@ -4805,68 +4831,39 @@ export class Core {
 		}
 
 		if (afterContent === beforeContent) {
-			if (!taskFilePath) {
-				try {
-					return { changed: false, task: (await this.fs.draftReferenceFromPath(filePath)).task };
-				} catch (error) {
-					return {
-						changed: false,
-						task: editableTask,
-						reason: error instanceof DraftParseError ? "unreadable" : "identity_conflict",
-					};
-				}
+			try {
+				return { changed: false, task: (await this.fs.draftReferenceFromPath(filePath)).task };
+			} catch (error) {
+				return {
+					changed: false,
+					task: editableTask,
+					reason: error instanceof DraftParseError ? "unreadable" : "identity_conflict",
+				};
 			}
-			const outcome = await reloadTaskAfterEdit(taskFilePath);
-			if ("failure" in outcome) {
-				return { changed: false, task: editableTask, reason: outcome.failure };
-			}
-			return { changed: false, task: outcome.task };
 		}
 
 		const now = new Date().toISOString().slice(0, 16).replace("T", " ");
 
-		if (!taskFilePath) {
-			// Draft close: hold the draft lock around the write+validate window so a concurrent
-			// edit cannot interleave with the save. The lock is never held across the interactive
-			// editor itself; contention detected inside fails fast and leaves the user's saved
-			// content on disk untouched. Identity or parse problems keep their distinct reasons.
-			const canonicalId = extractDraftIdFromFilename(basename(filePath)) ?? "";
-			try {
-				return await this.fs.withDraftLock({ filePath, canonicalId }, async () => {
-					const currentOnDisk = await Bun.file(filePath).text();
-					if (currentOnDisk !== afterContent) {
-						throw newTaskLockError(canonicalId);
-					}
-					await Bun.write(filePath, upsertTaskUpdatedDate(afterContent, now));
-					const validated = await this.fs.draftReferenceFromPath(filePath);
-					return { changed: true, task: validated.task };
-				});
-			} catch (error) {
-				if (error instanceof DraftParseError) {
-					return { changed: false, task: editableTask, reason: "unreadable" };
+		const canonicalId = extractDraftIdFromFilename(basename(filePath)) ?? "";
+		try {
+			return await this.fs.withDraftLock({ filePath, canonicalId }, async () => {
+				const currentOnDisk = await Bun.file(filePath).text();
+				if (currentOnDisk !== afterContent) {
+					throw newTaskLockError(canonicalId);
 				}
-				if (error instanceof DraftIdentityError) {
-					return { changed: false, task: editableTask, reason: "identity_conflict" };
-				}
-				throw error;
+				await Bun.write(filePath, upsertTaskUpdatedDate(afterContent, now));
+				const validated = await this.fs.draftReferenceFromPath(filePath);
+				return { changed: true, task: validated.task };
+			});
+		} catch (error) {
+			if (error instanceof DraftParseError) {
+				return { changed: false, task: editableTask, reason: "unreadable" };
 			}
+			if (error instanceof DraftIdentityError) {
+				return { changed: false, task: editableTask, reason: "identity_conflict" };
+			}
+			throw error;
 		}
-
-		await Bun.write(filePath, upsertTaskUpdatedDate(afterContent, now));
-
-		const outcome = await reloadTaskAfterEdit(taskFilePath);
-		if ("failure" in outcome) {
-			return { changed: false, task: editableTask, reason: outcome.failure };
-		}
-		const refreshedTask = outcome.task;
-		if (this.contentStore && refreshedTask) {
-			this.contentStore.upsertTask(refreshedTask);
-		}
-
-		return {
-			changed: true,
-			task: refreshedTask ?? { ...editableTask, updatedDate: now },
-		};
 	}
 
 	async openEditor(filePath: string, screen?: BlessedScreen): Promise<boolean> {

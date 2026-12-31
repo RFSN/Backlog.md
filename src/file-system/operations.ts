@@ -1338,7 +1338,7 @@ export class FileSystem {
 		return ids;
 	}
 
-	async promoteDraft(draftId: string): Promise<boolean> {
+	async promoteDraft(draftId: string, dependencies?: string[]): Promise<boolean> {
 		// Whole-file operation: filename binding decides which file is promoted; frontmatter
 		// equivalence is not required. Duplicate numeric identities still fail closed.
 		const sourcePath = await this.resolveDraftFilePath(draftId);
@@ -1351,6 +1351,7 @@ export class FileSystem {
 
 				const config = await this.loadConfig();
 				const { id: newTaskId, milestone, parentTaskId } = await this.allocateTaskIdentity(draft);
+				const { checkTaskWrites, dependencyIds } = await import("../core/task-dependencies.ts");
 
 				const promotedStatus =
 					!draft.status || draft.status.trim().toLowerCase() === "draft"
@@ -1361,6 +1362,7 @@ export class FileSystem {
 				const promotedTask: Task = {
 					...draft,
 					id: newTaskId,
+					dependencies: dependencyIds(dependencies),
 					milestone,
 					parentTaskId,
 					status: promotedStatus,
@@ -1369,6 +1371,7 @@ export class FileSystem {
 					filePath: undefined,
 				};
 
+				await checkTaskWrites(this, [promotedTask], "create");
 				await this.saveTask(promotedTask);
 
 				// Delete old draft file

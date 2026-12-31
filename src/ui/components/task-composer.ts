@@ -10,6 +10,7 @@ import {
 	createPopupChrome,
 	createScrollableViewport,
 	type FilterPopupChoice,
+	openMultiSelectFilterPopup,
 	openSingleSelectFilterPopup,
 } from "./filter-popup.ts";
 
@@ -137,6 +138,7 @@ export function deletionEnd(value: string, caretIndex: number): number {
 
 export type TaskComposerValues = {
 	milestone?: string;
+	dependencies?: string[];
 	title: string;
 	description: string;
 	status: string;
@@ -344,6 +346,7 @@ export function toTaskCreateInput(values: TaskComposerValues): TaskCreateInput {
 		title,
 		status: values.status,
 		...(values.milestone && { milestone: values.milestone }),
+		dependencies: values.dependencies,
 		...(description && { description }),
 		...(dueDate && { dueDate }),
 		...(values.type && { type: values.type }),
@@ -389,6 +392,7 @@ function displayChoice(value: string): string {
 }
 
 export type TaskComposerOptions = {
+	dependencyOptions?: string[];
 	milestones?: readonly { id: string; title: string }[];
 	screen: ScreenInterface;
 	statuses: readonly string[];
@@ -792,6 +796,20 @@ export async function openTaskComposer(options: TaskComposerOptions): Promise<Ta
 					});
 					if (!selected) return;
 					controller.values.milestone = selected;
+					const none = "无硬前置任务";
+					const dependencies = await openMultiSelectFilterPopup({
+						screen: options.screen,
+						title: "硬前置任务",
+						items: [none, ...(options.dependencyOptions ?? [])],
+						selectedItems: [],
+					});
+					if (!dependencies) return;
+					if (!dependencies.length || (dependencies.includes(none) && dependencies.length > 1)) {
+						controller.error = "请选择硬前置任务或单选「无硬前置任务」。";
+						showError();
+						return;
+					}
+					controller.values.dependencies = dependencies.includes(none) ? [] : dependencies;
 				} finally {
 					pickerOpen = false;
 					applyLayout();

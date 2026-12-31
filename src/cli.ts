@@ -581,6 +581,23 @@ function parseMilestoneTaskHandling(value: string | undefined): MilestoneRemoveA
 	return null;
 }
 
+function collectDependencies(value: string, previous: string[] = []) {
+	previous.push(value);
+	return previous;
+}
+function declaredDependencies(options: { dep?: unknown; dependsOn?: unknown; deps?: boolean }) {
+	const raw = [...toStringArray(options.dependsOn), ...toStringArray(options.dep)];
+	if (options.deps === false) {
+		if (raw.length) throw Error("--no-deps 与 --dep 或 --depends-on 不能同时使用。");
+		return [];
+	}
+	return raw.length ? raw.flatMap((value) => value.split(",")) : undefined;
+}
+
+function reportReady(task: Task) {
+	if (task.newlyReadyTaskIds) console.log(`新增就绪待办：${task.newlyReadyTaskIds.join(", ") || "无"}`);
+}
+
 function hasCreateFieldFlags(options: Record<string, unknown>): boolean {
 	return Boolean(
 		options.description !== undefined ||
@@ -605,6 +622,7 @@ function hasCreateFieldFlags(options: Record<string, unknown>): boolean {
 			options.draft ||
 			options.parent !== undefined ||
 			options.dependsOn !== undefined ||
+			options.deps === false ||
 			options.dep !== undefined ||
 			options.ref !== undefined ||
 			options.doc !== undefined ||
@@ -775,11 +793,17 @@ function validateTaskListFlags(
 	options: Record<string, unknown>,
 	{ supportsClearFlags }: { supportsClearFlags: boolean },
 ): string | undefined {
+	const rawDependencies = [...toStringArray(options.dependsOn), ...toStringArray(options.dep)];
+	if (
+		rawDependencies.some((value) => value.split(",").some((id) => !id.trim())) &&
+		!(supportsClearFlags && rawDependencies.length === 1 && !rawDependencies[0]?.trim())
+	)
+		return `前置任务编号不能为空。请填写完整编号或使用 ${supportsClearFlags ? "--clear-deps" : "--no-deps"}。`;
 	const isBlankListValue = (value: string) => parseDelimitedStringList(value) === undefined;
 	const clearFlag = (flag: string) => (supportsClearFlags ? flag : undefined);
 	return (
 		validateClearableListInput({
-			rawValues: [...toStringArray(options.dependsOn), ...toStringArray(options.dep)],
+			rawValues: rawDependencies,
 			cleared: Boolean(options.clearDeps),
 			isBlank: isBlankListValue,
 			setterFlags: "--depends-on or --dep",
@@ -1934,6 +1958,8 @@ taskCmd.hook("preSubcommand", (command, subcommand) => {
 addHelpSchema(taskCmd.command("create [title]"), {
 	required: [{ name: "title", type: "String", description: "Task title; prompted when omitted in interactive mode" }],
 	optional: [
+		{ name: "dep", type: "Comma-separated strings", description: "硬前置任务完整编号，正式任务与 --no-deps 二选一" },
+		{ name: "no-deps", type: "Boolean", description: "确认无硬前置任务" },
 		{ name: "description", type: "Markdown", description: "Task outcome and context" },
 		{
 			name: "status",
@@ -1979,9 +2005,9 @@ addHelpSchema(taskCmd.command("create [title]"), {
 	writes: "正式任务按里程碑从 M0-001 起分号。同仓工作树共享锁，独立克隆需同步后核对重号。",
 	output: "Created task details; use --plain for text output",
 	examples: [
-		'backlog task create "Add OAuth" -m m-0 --ac "Login succeeds"',
-		`backlog task create "Fix session expiry" -m m-0 --type ${TASK_TYPE_EXAMPLE}`,
-		'backlog task create -p M0-001 "Add tests"',
+		'backlog task create --no-deps "Add OAuth" -m m-0 --ac "Login succeeds"',
+		`backlog task create --no-deps "Fix session expiry" -m m-0 --type ${TASK_TYPE_EXAMPLE}`,
+		'backlog task create --no-deps -p M0-001 "Add tests"',
 	],
 })
 	.option("-d, --description <text>", "task description")
@@ -2019,15 +2045,10 @@ addHelpSchema(taskCmd.command("create [title]"), {
 	.option(
 		"--depends-on <taskIds>",
 		"specify task dependencies (comma-separated or use multiple times)",
-		(value, previous) => {
-			const soFar = Array.isArray(previous) ? previous : previous ? [previous] : [];
-			return [...soFar, value];
-		},
+		collectDependencies,
 	)
-	.option("--dep <taskIds>", "specify task dependencies (shortcut for --depends-on)", (value, previous) => {
-		const soFar = Array.isArray(previous) ? previous : previous ? [previous] : [];
-		return [...soFar, value];
-	})
+	.option("--no-deps", "确认无硬前置任务，与 --dep 二选一")
+	.option("--dep <taskIds>", "硬前置任务完整编号，多个编号用逗号分隔", collectDependencies)
 	.option("--ref <reference>", "add reference URL or file path (can be used multiple times)", (value, previous) => {
 		const soFar = Array.isArray(previous) ? previous : previous ? [previous] : [];
 		return [...soFar, value];
@@ -2076,6 +2097,7 @@ addHelpSchema(taskCmd.command("create [title]"), {
 			try {
 				const { task, filePath } = await core.createTaskFromInput(wizardInput);
 				console.log(`Created task ${task.id}`);
+				reportReady(task);
 				if (filePath) {
 					console.log(`File: ${filePath}`);
 				}
@@ -2107,9 +2129,8 @@ addHelpSchema(taskCmd.command("create [title]"), {
 			return;
 		}
 
-		const dependencies = parseDelimitedStringList([...toStringArray(options.dependsOn), ...toStringArray(options.dep)]);
-
 		try {
+			const dependencies = declaredDependencies(options);
 			const criteria = processAcceptanceCriteriaOptions(options);
 			const milestone = options.milestone;
 			const { task, filePath } = await core.createTaskFromInput({
@@ -2149,6 +2170,7 @@ addHelpSchema(taskCmd.command("create [title]"), {
 			}
 
 			console.log(`Created task ${task.id}`);
+			reportReady(task);
 			console.log(`File: ${filePath}`);
 		} catch (error) {
 			console.error(error instanceof Error ? error.message : String(error));
@@ -3246,6 +3268,7 @@ async function performEdit(target: EditCommandTarget, requestedIds: string[] | u
 		try {
 			const updatedTask = await target.update(core, existingTaskForWizard, wizardInput);
 			console.log(`Updated ${target.label.toLowerCase()} ${updatedTask.id}`);
+			reportReady(updatedTask);
 		} catch (error) {
 			console.error(formatTaskEditError(error, existingTaskForWizard.id, target.label.toLowerCase()));
 			process.exitCode = 1;
@@ -3612,6 +3635,7 @@ async function performEdit(target: EditCommandTarget, requestedIds: string[] | u
 		}
 
 		console.log(`Updated ${target.label.toLowerCase()} ${updatedTask.id}`);
+		reportReady(updatedTask);
 		return;
 	}
 
@@ -3622,6 +3646,7 @@ async function performEdit(target: EditCommandTarget, requestedIds: string[] | u
 		try {
 			const updated = await target.update(core, task, buildTaskUpdateInput(editArgs));
 			console.log(`Updated ${target.label.toLowerCase()} ${updated.id}`);
+			reportReady(updated);
 		} catch (error) {
 			editFailures.push({ taskId: task.id, message: formatTaskEditError(error, task.id, target.label.toLowerCase()) });
 		}
@@ -3741,15 +3766,9 @@ function configureEditCommand(cmd: Command) {
 		.option(
 			"--depends-on <taskIds>",
 			'set task dependencies (comma-separated or use multiple times); pass "" to clear them',
-			(value, previous) => {
-				const soFar = Array.isArray(previous) ? previous : previous ? [previous] : [];
-				return [...soFar, value];
-			},
+			collectDependencies,
 		)
-		.option("--dep <taskIds>", "set task dependencies (shortcut for --depends-on)", (value, previous) => {
-			const soFar = Array.isArray(previous) ? previous : previous ? [previous] : [];
-			return [...soFar, value];
-		})
+		.option("--dep <taskIds>", "set task dependencies (shortcut for --depends-on)", collectDependencies)
 		.option(
 			"--ref <reference>",
 			'replace all references (comma-separated or repeatable; cannot combine with --add-ref/--remove-ref); pass "" to clear them',
@@ -4321,12 +4340,14 @@ draftCmd
 draftCmd
 	.command("promote <taskId>")
 	.description("晋升草稿为正式任务，须先用 draft edit -m 指定活动里程碑或继承父任务里程碑")
-	.action(async (taskId: string) => {
+	.option("--dep <taskIds>", "硬前置任务完整编号，多个编号用逗号分隔", collectDependencies)
+	.option("--no-deps", "确认无硬前置任务")
+	.action(async (taskId: string, options) => {
 		const cwd = await requireProjectRoot();
 		const core = new Core(cwd);
 		try {
-			// Same as archive: the argument selects the file, so it must not be re-resolved by ID.
-			if (await core.promoteDraft(taskId)) {
+			const promoted = await core.promoteDraft(taskId, undefined, declaredDependencies(options), reportReady);
+			if (promoted) {
 				console.log(`Promoted draft ${normalizeId(taskId, DRAFT_PREFIX)}`);
 			} else {
 				console.error(`Draft ${taskId} not found.`);

@@ -555,9 +555,13 @@ async function runTaskWizardValues(params: {
 			{
 				type: "text",
 				name: "dependencies",
+				validate: (value) =>
+					params.mode === "create" && values.status.toLowerCase() !== "draft" && !value?.trim()
+						? "请填写硬前置任务编号或 --no-deps。"
+						: undefined,
 				message:
 					params.mode === "create"
-						? "Dependencies (comma-separated task IDs)"
+						? "硬前置任务完整编号（逗号分隔，无前置输入 --no-deps）"
 						: "Dependencies (comma-separated task IDs; blank keeps current value)",
 			},
 		];
@@ -704,7 +708,8 @@ export async function runTaskCreateWizard(
 	const labels = parseListInput(values.labels);
 	const references = parseListInput(values.references);
 	const documentation = parseListInput(values.documentation);
-	const dependencies = parseListInput(values.dependencies);
+	const declaration = values.dependencies.trim();
+	const dependencies = declaration ? declaration.split(",").map((id) => id.trim()) : undefined;
 	const acceptanceCriteria = parseChecklistInput(values.acceptanceCriteria).map((entry) => ({
 		text: entry.text,
 		checked: false,
@@ -721,7 +726,7 @@ export async function runTaskCreateWizard(
 		...(dueDate && { dueDate }),
 		...(assignee.length > 0 && { assignee }),
 		...(labels.length > 0 && { labels }),
-		...(dependencies.length > 0 && { dependencies }),
+		dependencies: declaration === "--no-deps" ? [] : dependencies,
 		...(references.length > 0 && { references }),
 		...(documentation.length > 0 && { documentation }),
 		...(acceptanceCriteria.length > 0 && { acceptanceCriteria }),

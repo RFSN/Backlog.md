@@ -1091,6 +1091,11 @@ export async function renderBoardTui(
 			syncBoardAreaLayout();
 		};
 
+		const reportReady = (tasks: Task[], feedback = "") => {
+			const ids = [...new Set(tasks.flatMap((task) => task.newlyReadyTaskIds ?? []))];
+			const message = [ids.length ? `新增就绪待办：${ids.join(", ")}` : "", feedback].filter(Boolean).join(" | ");
+			if (message) showTransientFooter(message, 6000);
+		};
 		const showTransientFooter = (message: string, durationMs = 3000, renderImmediately = true) => {
 			transientFooterContent = message;
 			clearFooterTimer();
@@ -1246,6 +1251,10 @@ export async function renderBoardTui(
 				task = await runWithModalGuard(async () =>
 					(options?.taskComposer ?? openTaskComposer)({
 						screen,
+						dependencyOptions:
+							options?.createTask && !options.core
+								? currentTasks.map((t) => t.id)
+								: (await (await getCore()).loadWorkingCopyTasks(true)).map((t) => t.id),
 						milestones: options?.createTask && !options.core ? undefined : await (await getCore()).fs.listMilestones(),
 						statuses: configuredWorkflowStatuses,
 						types: options?.types,
@@ -1284,7 +1293,11 @@ export async function renderBoardTui(
 			if (!draft) currentTasks = upsertBoardTask(currentTasks, task);
 			const visible = !draft && getFilteredTasks().some((candidate) => candidate.id === task.id);
 			const outcome = getCreatedTaskBoardOutcome(task, visible);
-			showTransientFooter(` {${outcome.tone}-fg}${outcome.message}{/}`, 6000, false);
+			showTransientFooter(
+				` {${outcome.tone}-fg}${outcome.message}${task.newlyReadyTaskIds?.length ? ` 新增就绪待办：${task.newlyReadyTaskIds.join(", ")}` : ""}{/}`,
+				6000,
+				false,
+			);
 			renderView(outcome.focusTaskId);
 		});
 
@@ -1508,13 +1521,14 @@ export async function renderBoardTui(
 
 				// The editor owned the terminal; repaint even when nothing changed.
 				renderView();
-				showTransientFooter(
+				reportReady(
+					result.task ? [result.task] : [],
 					result.changed
 						? ` {green-fg}Task ${result.task?.id ?? task.id} marked modified.{/}`
 						: ` {gray-fg}No changes detected for ${result.task?.id ?? task.id}.{/}`,
 				);
-			} catch (_error) {
-				showTransientFooter(" {red-fg}Failed to open editor.{/}");
+			} catch (error) {
+				showTransientFooter(String(error), 6000);
 			}
 		};
 
@@ -1707,11 +1721,11 @@ export async function renderBoardTui(
 
 				moveOp = null;
 				renderView();
-
-				if (failures.length > 0) {
-					const details = failures.map((failure) => `${failure.taskId}: ${failure.reason}`).join("; ");
-					showTransientFooter(` {red-fg}Could not move ${failures.length} of the selected tasks — ${details}{/}`, 6000);
-				}
+				const details = failures.map((failure) => `${failure.taskId}: ${failure.reason}`).join("; ");
+				reportReady(
+					changedTasks,
+					failures.length ? ` {red-fg}Could not move ${failures.length} of the selected tasks — ${details}{/}` : "",
+				);
 			} catch (error) {
 				// On error, cancel the move and restore original positions
 				if (process.env.DEBUG) {
@@ -1719,6 +1733,7 @@ export async function renderBoardTui(
 				}
 				moveOp = null;
 				renderView();
+				showTransientFooter(String(error), 6000);
 			} finally {
 				movePending = false;
 				settleMoveWrite();
@@ -1788,8 +1803,8 @@ export async function renderBoardTui(
 				// Exit move mode
 				moveOp = null;
 
-				// Render with updated local state
 				renderView();
+				reportReady(changedTasks);
 			} catch (error) {
 				// On error, cancel the move and restore original position
 				if (process.env.DEBUG) {
@@ -1797,6 +1812,7 @@ export async function renderBoardTui(
 				}
 				moveOp = null;
 				renderView();
+				showTransientFooter(String(error), 6000);
 			} finally {
 				movePending = false;
 				settleMoveWrite();

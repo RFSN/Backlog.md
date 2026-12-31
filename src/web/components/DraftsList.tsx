@@ -52,17 +52,23 @@ const DraftsList: React.FC<DraftsListProps> = ({ onEditTask, onNewDraft, dateFor
     }
   };
 
-  const handlePromoteDraft = async (draftId: string) => {
+  const handlePromoteDraft = async (draft: Task) => {
+    const draftId = draft.id;
+    const dependencies = draft.dependencies;
+    if (!window.confirm(dependencies.length ? "确认硬前置任务为 " + dependencies.join(", ") + "？" : "确认无硬前置任务？")) return;
     try {
       const response = await fetch(`/api/drafts/${draftId}/promote`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dependencies }),
       });
       
       if (!response.ok) {
-        throw new Error(`Failed to promote draft: ${response.statusText}`);
+        throw new Error((await response.json()).error || response.statusText);
       }
       
-      // Reload drafts after successful promotion
+      const result = await response.json();
+      if (result.newlyReadyTaskIds?.length) window.alert("新增就绪待办：" + result.newlyReadyTaskIds.join(", "));
       await loadDrafts();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to promote draft');
@@ -179,7 +185,7 @@ const DraftsList: React.FC<DraftsListProps> = ({ onEditTask, onNewDraft, dateFor
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        handlePromoteDraft(draft.id);
+                        handlePromoteDraft(draft);
                       }}
                       className="inline-flex items-center px-3 py-1.5 bg-green-500 text-white text-sm font-medium rounded-md hover:bg-green-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-400 dark:focus:ring-offset-gray-800 transition-colors duration-200"
                     >
