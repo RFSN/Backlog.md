@@ -93,6 +93,7 @@ describe("MCP draft support via task tools", () => {
 			},
 		});
 
+		const milestone = await mcpServer.filesystem.createMilestone("Release");
 		const promoteResult = await mcpServer.testInterface.callTool({
 			params: {
 				name: "task_edit",
@@ -100,13 +101,17 @@ describe("MCP draft support via task tools", () => {
 					id: "draft-1",
 					status: "To Do",
 					title: "Promoted task",
+					milestone: milestone.id,
+					dependencies: [],
 				},
 			},
 		});
 
-		expect(getText(promoteResult.content)).toContain("Task TASK-1 - Promoted task");
+		expect(getText(promoteResult.content)).toContain("Task M0-001 - Promoted task");
 
-		const promoted = await mcpServer.getTask("task-1");
+		const promoted = await mcpServer.getTask("m0-001");
+		expect(promoted?.dependencies).toEqual([]);
+		expect(promoted?.milestone).toBe(milestone.id);
 		expect(promoted?.status).toBe("To Do");
 
 		const removedDraft = await mcpServer.filesystem.loadDraft("draft-1");
@@ -116,7 +121,7 @@ describe("MCP draft support via task tools", () => {
 			params: {
 				name: "task_edit",
 				arguments: {
-					id: "task-1",
+					id: "m0-001",
 					status: "Draft",
 					title: "Demoted draft",
 				},
@@ -132,26 +137,31 @@ describe("MCP draft support via task tools", () => {
 		expect(demotedDraft?.status).toBe("Draft");
 		expect(demotedDraft?.title).toBe("Demoted draft");
 
-		const taskFile = await mcpServer.filesystem.loadTask("task-1");
+		const taskFile = await mcpServer.filesystem.loadTask("m0-001");
 		expect(taskFile).toBeNull();
 	});
 
 	it("reports dependent cleanup when task_edit demotes a task", async () => {
+		const milestone = await mcpServer.filesystem.createMilestone("Release");
 		await mcpServer.testInterface.callTool({
-			params: { name: "task_create", arguments: { title: "Demotion target" } },
+			params: {
+				name: "task_create",
+				arguments: { title: "Demotion target", milestone: milestone.id, dependencies: [] },
+			},
 		});
 		await mcpServer.testInterface.callTool({
 			params: {
 				name: "task_create",
-				arguments: { title: "Dependent", dependencies: ["TASK-1"] },
+				arguments: { title: "Dependent", milestone: milestone.id, dependencies: ["M0-001"] },
 			},
 		});
 
 		const result = await mcpServer.testInterface.callTool({
-			params: { name: "task_edit", arguments: { id: "TASK-1", status: "Draft" } },
+			params: { name: "task_edit", arguments: { id: "M0-001", status: "Draft" } },
 		});
 
-		expect(getText(result.content)).toContain("Removed references to TASK-1 from TASK-2.");
+		expect(getText(result.content)).toContain("Removed references to M0-001 from M0-002.");
+		expect((await mcpServer.filesystem.loadTask("M0-002"))?.dependencies).toEqual([]);
 	});
 
 	it("task_edit status promotion fails fast under a held draft lock", async () => {
@@ -168,24 +178,16 @@ describe("MCP draft support via task tools", () => {
 		const reference = await mcpServer.filesystem.resolveDraftReference("DRAFT-1");
 		if (!reference) throw new Error("expected draft reference");
 
-		let release: () => void = () => {};
-		try {
-			const held = new Promise<void>((resolveHeld) => {
-				void mcpServer.filesystem.withDraftLock(reference, async () => {
-					resolveHeld();
-					await new Promise<void>((resolveRelease) => {
-						release = resolveRelease;
-					});
-				});
-			});
-			await held;
-
+		const milestone = await mcpServer.filesystem.createMilestone("Release");
+		await mcpServer.filesystem.withDraftLock(reference, async () => {
 			const result = await mcpServer.testInterface.callTool({
 				params: {
 					name: "task_edit",
 					arguments: {
 						id: "DRAFT-1",
 						status: "To Do",
+						milestone: milestone.id,
+						dependencies: [],
 					},
 				},
 			});
@@ -195,9 +197,7 @@ describe("MCP draft support via task tools", () => {
 
 			const stillDraft = await mcpServer.filesystem.loadDraft("DRAFT-1");
 			expect(stillDraft?.status).toBe("Draft");
-		} finally {
-			release();
-		}
+		});
 	});
 
 	it("task_edit fails closed when duplicate numeric draft identities exist", async () => {
@@ -289,7 +289,10 @@ describe("MCP draft support via task tools", () => {
 		const numericId = milestone.id.replace(/^m-/i, "");
 
 		await mcpServer.testInterface.callTool({
-			params: { name: "task_create", arguments: { title: "Milestone task", milestone: milestone.id } },
+			params: {
+				name: "task_create",
+				arguments: { title: "Milestone task", milestone: milestone.id, dependencies: [] },
+			},
 		});
 		await mcpServer.testInterface.callTool({
 			params: {
@@ -319,19 +322,21 @@ describe("MCP draft support via task tools", () => {
 	it("keeps active and archived milestone IDs distinct when their titles are reused", async () => {
 		const archivedMilestone = await mcpServer.filesystem.createMilestone("Shared Release");
 		await mcpServer.filesystem.createMilestone("Keep allocator advanced");
+		const createPair = async (label: string, milestone: string) => {
+			const task = await mcpServer.testInterface.callTool({
+				params: { name: "task_create", arguments: { title: `${label} task`, milestone, dependencies: [] } },
+			});
+			expect(getText(task.content)).toContain(`${label} task`);
+			const draft = await mcpServer.testInterface.callTool({
+				params: { name: "task_create", arguments: { title: `${label} draft`, status: "Draft", milestone } },
+			});
+			expect(getText(draft.content)).toContain(`${label} draft`);
+		};
+		await createPair("Archived", archivedMilestone.id);
 		expect((await mcpServer.archiveMilestone(archivedMilestone.id, false)).success).toBe(true);
 		const activeMilestone = await mcpServer.filesystem.createMilestone("Shared Release");
 
-		for (const [title, status, milestone] of [
-			["Archived task", undefined, archivedMilestone.id],
-			["Active task", undefined, activeMilestone.id],
-			["Archived draft", "Draft", archivedMilestone.id],
-			["Active draft", "Draft", activeMilestone.id],
-		] as const) {
-			await mcpServer.testInterface.callTool({
-				params: { name: "task_create", arguments: { title, status, milestone } },
-			});
-		}
+		await createPair("Active", activeMilestone.id);
 
 		for (const [query, included, excluded] of [
 			[archivedMilestone.id, "Archived", "Active"],

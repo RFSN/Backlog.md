@@ -26,7 +26,7 @@ const buildTask = (id: string, status: string, ordinal?: number, overrides: Part
 
 const createTasks = async (tasks: Array<[string, string, number?]>) => {
 	for (const [id, status, ordinal] of tasks) {
-		await core.createTask(buildTask(id, status, ordinal), false);
+		await core.filesystem.saveTask(buildTask(id, status, ordinal));
 	}
 };
 
@@ -281,9 +281,9 @@ describe("Core.moveTasksToStatus", () => {
 
 		it("scopes append ordering to the target lane instead of the whole status", async () => {
 			await createTasks([["task-1", "To Do", 1000]]);
-			await core.createTask(buildTask("task-3", "In Progress", 1000, { milestone: "Release 1" }), false);
+			await core.filesystem.saveTask(buildTask("task-3", "In Progress", 1000, { milestone: "Release 1" }));
 			// Same status, different lane, and no ordinal: a drop into Release 1 must not touch it.
-			await core.createTask(buildTask("task-4", "In Progress", undefined, { milestone: "Release 2" }), false);
+			await core.filesystem.saveTask(buildTask("task-4", "In Progress", undefined, { milestone: "Release 2" }));
 
 			const result = await core.moveTasksToStatus({
 				taskIds: ["task-1"],
