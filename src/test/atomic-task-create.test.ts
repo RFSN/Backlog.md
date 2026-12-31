@@ -23,8 +23,22 @@ function createDeferred<T>(): Deferred<T> {
 	return { promise, resolve, reject };
 }
 
-async function expectResolvesWithin(promise: Promise<unknown>, timeoutMs: number, label: string): Promise<void> {
-	await withTimeout(promise, label, timeoutMs);
+async function waitForSignal(signal: Promise<void>, operation: Promise<unknown>, label: string, timeoutMs = 5000) {
+	const earlyCompletion = operation.then(() => {
+		throw new Error(`操作在${label}前已完成`);
+	});
+	await withTimeout(Promise.race([signal, earlyCompletion]), label, timeoutMs);
+}
+
+function observeCreateLock(core: Core) {
+	const requested = createDeferred<void>();
+	const acquire = core.fs.withCreateLock.bind(core.fs);
+	core.fs.withCreateLock = (fn, options) => {
+		const result = acquire(fn, options);
+		requested.resolve();
+		return result;
+	};
+	return requested.promise;
 }
 
 describe("atomic task creation", () => {
@@ -64,7 +78,7 @@ describe("atomic task creation", () => {
 		const second = new Core(testDir);
 		const firstSaving = createDeferred<void>();
 		const release = createDeferred<void>();
-		const secondWaiting = createDeferred<void>();
+		const secondWaiting = observeCreateLock(second);
 		const writes: string[] = [];
 		const saveFirst = first.fs[store].bind(first.fs);
 		const saveSecond = second.fs[store].bind(second.fs);
@@ -78,20 +92,15 @@ describe("atomic task creation", () => {
 			writes.push("second");
 			return saveSecond(task);
 		};
-		const acquire = second.withCreateLock.bind(second);
-		second.withCreateLock = async (fn) => {
-			secondWaiting.resolve();
-			return acquire(fn);
-		};
 
 		const initial = startFirst(first);
 		const pending = [initial];
 		try {
-			await withTimeout(Promise.race([firstSaving.promise, initial]), "首次保存", 5000);
+			await waitForSignal(firstSaving.promise, initial, "首次保存");
 			expect(writes).toEqual(["first"]);
 			const next = startSecond(second);
 			pending.push(next);
-			await withTimeout(Promise.race([secondWaiting.promise, next]), "第二次申请创建锁", 5000);
+			await waitForSignal(secondWaiting, next, "第二次申请创建锁");
 			await expect(second.fs.withCreateLock(async () => "unexpected", { timeoutMs: 0 })).rejects.toThrow(
 				CREATE_LOCK_ERROR_MESSAGE,
 			);
@@ -186,16 +195,15 @@ describe("atomic task creation", () => {
 		const firstCreate = first.fs.createMilestone("Alpha Milestone");
 		const pending = [firstCreate];
 		try {
-			await expectResolvesWithin(
-				Promise.race([firstEnteredWrite.promise, firstCreate]),
-				250,
-				"first milestone create should reach Bun.write",
-			);
+			await waitForSignal(firstEnteredWrite.promise, firstCreate, "首次里程碑写入", 250);
 			expect(writeEntries).toBe(1);
+			const secondWaiting = observeCreateLock(second);
 			const secondCreate = second.fs.createMilestone("Beta Milestone");
 			pending.push(secondCreate);
-			await Promise.resolve();
-			await Promise.resolve();
+			await waitForSignal(secondWaiting, secondCreate, "第二次申请创建锁");
+			await expect(second.fs.withCreateLock(async () => "unexpected", { timeoutMs: 0 })).rejects.toThrow(
+				CREATE_LOCK_ERROR_MESSAGE,
+			);
 			expect(writeEntries).toBe(1);
 			releaseFirstWrite.resolve();
 			const [createdA, createdB] = await Promise.all([firstCreate, secondCreate]);

@@ -1,5 +1,17 @@
 import type { Dirent } from "node:fs";
-import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import {
+	type FileHandle,
+	lstat,
+	mkdir,
+	open,
+	readdir,
+	readFile,
+	realpath,
+	rename,
+	stat,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import lockfile from "proper-lockfile";
@@ -333,7 +345,7 @@ function isWithinDirectory(directory: string, path: string): boolean {
  * speaks only about that file: a command that saves several records may have saved others before
  * this save was refused.
  */
-function pathTakenError(path: string): Error {
+export function pathTakenError(path: string): Error {
 	return new Error(
 		`Cannot write ${path}: another file already exists at that path and was left unchanged. Move or rename the existing file, then try again.`,
 	);
@@ -450,7 +462,12 @@ function replaceDecisionStatus(content: string, status: string): string | null {
 	}
 }
 
+interface TaskPublication {
+	created?: { handle: FileHandle; createdContent: Buffer };
+}
+
 export class FileSystem {
+	private readonly publications = new WeakMap<Task, TaskPublication>();
 	private resolvedBacklogDir: string;
 	private resolvedBacklogDirName: string;
 	private resolvedConfigPath: string;
@@ -937,6 +954,21 @@ export class FileSystem {
 		return (await this.resolveTaskWriteTarget(task, isDraft)).filePath;
 	}
 
+	async saveNewTask(task: Task, isDraft: boolean) {
+		const publication: TaskPublication = {};
+		this.publications.set(task, publication);
+		try {
+			const filePath = isDraft ? await this.saveDraft(task) : await this.saveTask(task);
+			if (!publication.created) throw new Error(`无法确认新建文件的归属，请复核 ${filePath}。`);
+			return { filePath, ...publication.created };
+		} catch (error) {
+			await publication.created?.handle.close();
+			throw error;
+		} finally {
+			this.publications.delete(task);
+		}
+	}
+
 	async saveTask(task: Task): Promise<string> {
 		assertTaskMilestone(task.id, task.milestone);
 		const { id: taskId, filePath: filepath, loadedFromPath } = await this.resolveTaskWriteTarget(task);
@@ -969,7 +1001,7 @@ export class FileSystem {
 		};
 		const content = serializeTask(normalizedTask);
 
-		await this.writeRecordFile(filepath, content, loadedFromPath);
+		await this.writeRecordFile(filepath, content, loadedFromPath, this.publications.get(task));
 		return filepath;
 	}
 
@@ -991,13 +1023,20 @@ export class FileSystem {
 		targetPath: string,
 		content: string,
 		loadedFromPath: string | undefined,
+		publication?: TaskPublication,
 	): Promise<string | undefined> {
 		await this.ensureDirectoryExists(dirname(targetPath));
 
 		if (!loadedFromPath) {
 			try {
-				// "wx" fails when anything exists at the path, so checking and writing are one step.
-				await writeFile(targetPath, content, { flag: "wx" });
+				if (publication) {
+					const createdContent = Buffer.from(content);
+					const handle = await open(targetPath, "wx+");
+					publication.created = { handle, createdContent };
+					await handle.writeFile(createdContent);
+				} else {
+					await writeFile(targetPath, content, { flag: "wx" });
+				}
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "EEXIST") throw pathTakenError(targetPath);
 				throw error;
@@ -1447,7 +1486,7 @@ export class FileSystem {
 		// Normalize the draft ID to uppercase before serialization
 		const content = serializeTask({ ...task, id: draftId });
 
-		await this.writeRecordFile(filepath, content, loadedFromPath);
+		await this.writeRecordFile(filepath, content, loadedFromPath, this.publications.get(task));
 		return filepath;
 	}
 

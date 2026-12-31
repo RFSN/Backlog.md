@@ -978,6 +978,61 @@ describe("TUI task composer canonical persistence", () => {
 		});
 	}
 
+	it("旧请求回滚时保留另一请求已重建的同路径同内容任务", async () => {
+		await initializeGitRepository(testDir);
+		const path = "backlog/tasks/m-0 - release/M0-001.md";
+		await installFailingHook(
+			testDir,
+			`set -e
+file="${path}"
+cp "$file" .git/original
+rm "\${file:?}"
+touch .git/removed
+for i in $(seq 1 150); do test -f .git/release && exit 1; sleep 0.03; done
+exit 1`,
+		);
+		const replacement = new Core(testDir);
+		const rollbackWaiting = Promise.withResolvers<void>();
+		const record = task({ milestone: "m-0" });
+		const failed = core.createTask(record, true).then(
+			() => "",
+			(error) => String(error),
+		);
+		try {
+			await retry(
+				async () => {
+					if (!(await Bun.file(join(testDir, ".git/removed")).exists())) throw Error("钩子尚未删除文件");
+				},
+				14,
+				30,
+			);
+			const acquire = core.withCreateLock.bind(core);
+			core.withCreateLock = (fn) => {
+				rollbackWaiting.resolve();
+				return acquire(fn);
+			};
+			const save = replacement.fs.saveTask.bind(replacement.fs);
+			replacement.fs.saveTask = async (next) => {
+				expect(next.id).toBe("M0-001");
+				await Bun.write(join(testDir, ".git/release"), "release");
+				await withTimeout(rollbackWaiting.promise, "旧请求等待创建锁", 3000);
+				return save(next);
+			};
+			const created = await replacement.createTask(record, false);
+			expect(created).toBe(join(testDir, path));
+			const message = await failed;
+			expect(await readFile(created)).toEqual(await readFile(join(testDir, ".git/original")));
+			expect(await $`git show :${path}`.cwd(testDir).text()).toBe(await readFile(created, "utf8"));
+			expect(message).toContain("M0-001");
+			expect(message).toContain("复核");
+		} finally {
+			await Bun.write(join(testDir, ".git/release"), "release");
+			await failed;
+			replacement.disposeContentStore();
+			replacement.disposeSearchService();
+		}
+	});
+
 	it("失败钩子删除工作区文件后保留同路径的外部暂存内容", async () => {
 		await initializeGitRepository(testDir);
 		const path = "backlog/tasks/m-0 - release/M0-001.md";
@@ -991,9 +1046,20 @@ rm "\${file:?}"
 exit 1`,
 		);
 
+		const creation = core.createTaskFromInput({ title: "并发暂存", milestone: "m-0", dependencies: [] }, true);
+		await expect(creation).rejects.toThrow("manual Git review is required");
+		expect(await Bun.file(join(testDir, path)).exists()).toBe(false);
+		expect(await $`git show :${path}`.cwd(testDir).text()).toBe("外部暂存内容");
+		const message = await creation.then(
+			() => "",
+			(error) => String(error),
+		);
+		expect(message).toContain("工作区文件缺失");
+		expect(message).not.toContain("remains in use");
+		await rm(join(testDir, ".git/hooks/pre-commit"));
 		await expect(
-			core.createTaskFromInput({ title: "并发暂存", milestone: "m-0", dependencies: [] }, true),
-		).rejects.toThrow("manual Git review is required");
+			core.createTaskFromInput({ title: "再次创建", milestone: "m-0", dependencies: [] }, true),
+		).rejects.toThrow("暂存");
 		expect(await Bun.file(join(testDir, path)).exists()).toBe(false);
 		expect(await $`git show :${path}`.cwd(testDir).text()).toBe("外部暂存内容");
 	});
@@ -1043,6 +1109,20 @@ exit 1`,
 
 			expect(await readFile(preExistingPath, "utf8")).toBe(preExistingContent);
 			expect(await readdir(join(testDir, "backlog", folder))).toEqual([fileName]);
+		});
+
+		it(`自动提交创建${kind}时保护仅存于索引的同路径内容`, async () => {
+			await initializeGitRepository(testDir);
+			const path = `backlog/${folder}/${fileName}`;
+			const file = join(testDir, path);
+			await Bun.write(file, "外部暂存");
+			await $`git add -- ${path}`.cwd(testDir).quiet();
+			await rm(file);
+			const before = await $`git rev-parse HEAD`.cwd(testDir).text();
+			await expect(core.createTaskFromInput({ title: "Preexisting", status, ...scope }, true)).rejects.toThrow("暂存");
+			expect(await Bun.file(file).exists()).toBe(false);
+			expect(await $`git show :${path}`.cwd(testDir).text()).toBe("外部暂存");
+			expect(await $`git rev-parse HEAD`.cwd(testDir).text()).toBe(before);
 		});
 
 		it(`leaves the file and the Git index untouched when a ${kind} create is refused`, async () => {

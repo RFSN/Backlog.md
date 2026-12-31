@@ -1,4 +1,4 @@
-import { chmod, mkdir, rename as moveFile, readFile, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, rename as moveFile, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DEFAULT_DIRECTORIES, DEFAULT_STATUSES, FALLBACK_STATUS } from "../constants/index.ts";
@@ -9,6 +9,7 @@ import {
 	FileSystem,
 	isConfigValueError,
 	newTaskLockError,
+	pathTakenError,
 } from "../file-system/operations.ts";
 import { type GitBranchTip, type GitIndexEntry, GitOperations } from "../git/operations.ts";
 import { parseFrontmatter } from "../markdown/frontmatter.ts";
@@ -152,18 +153,9 @@ interface BlessedScreen {
 	emit(event: string): void;
 }
 
-interface CreatedTaskWrite {
-	filePath: string;
-	createdContent: Buffer;
-	previousIndexEntries?: GitIndexEntry[];
+type CreatedTaskWrite = Awaited<ReturnType<FileSystem["saveNewTask"]>> & {
 	generatedIndexEntries?: GitIndexEntry[];
-}
-
-interface CreatedTaskRollbackResult {
-	indexRestored: boolean;
-	workingPathRestored: boolean;
-	references?: string[];
-}
+};
 
 const REMOTE_REF_REFRESH_INTERVAL_MS = 60_000;
 
@@ -1950,23 +1942,11 @@ export class Core {
 		}
 	}
 
-	private async writePreparedTask(task: Task, isDraft: boolean): Promise<string> {
-		if (isDraft) {
-			task.status = "Draft";
-			normalizeAssignee(task);
-			return await this.fs.saveDraft(task);
-		}
-
-		normalizeAssignee(task);
-		return await this.fs.saveTask(task);
-	}
-
 	private async finalizeCreatedTask(
 		task: Task,
-		filepath: string,
+		write: CreatedTaskWrite,
 		isDraft: boolean,
 		autoCommit: boolean,
-		write?: CreatedTaskWrite,
 	): Promise<Task | null> {
 		const savedTask = isDraft ? await this.fs.loadDraft(task.id) : await this.fs.loadTask(task.id);
 
@@ -1976,12 +1956,12 @@ export class Core {
 
 		if (autoCommit) {
 			if (isDraft) {
-				await this.git.addFile(filepath);
-				if (write) write.generatedIndexEntries = await this.git.getIndexEntries(filepath);
-				await this.git.commitTaskChange(task.id, `Create draft ${task.id}`, filepath);
+				await this.git.addFile(write.filePath);
+				write.generatedIndexEntries = await this.git.getIndexEntries(write.filePath);
+				await this.git.commitTaskChange(task.id, `Create draft ${task.id}`, write.filePath);
 			} else {
-				await this.git.addAndCommitTaskFile(task.id, filepath, "create", (entries) => {
-					if (write) write.generatedIndexEntries = entries;
+				await this.git.addAndCommitTaskFile(task.id, write.filePath, "create", (entries) => {
+					write.generatedIndexEntries = entries;
 				});
 			}
 		}
@@ -1989,39 +1969,60 @@ export class Core {
 		return savedTask;
 	}
 
-	private async readFileIfPresent(filePath: string): Promise<Buffer | null> {
+	private async createdPathState(write: CreatedTaskWrite) {
+		const original = await write.handle.stat({ bigint: true });
+		const content = Buffer.alloc(write.createdContent.length);
+		const { bytesRead } = await write.handle.read(content, 0, content.length, 0);
 		try {
-			return await readFile(filePath);
+			const current = await lstat(write.filePath, { bigint: true });
+			if (current.dev !== original.dev || current.ino !== original.ino) return "replaced";
+			return current.size === BigInt(content.length) &&
+				bytesRead === content.length &&
+				content.equals(write.createdContent)
+				? "owned"
+				: "edited";
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
 			throw error;
 		}
 	}
 
-	private async rollbackCreatedTask(write: CreatedTaskWrite, taskId?: string): Promise<CreatedTaskRollbackResult> {
-		let indexRestored = true;
-		if (write.generatedIndexEntries) {
-			indexRestored = await this.git.restoreIndexEntriesIfMatches(
-				write.filePath,
-				write.generatedIndexEntries,
-				write.previousIndexEntries ?? [],
-			);
+	private async rollbackCreatedTask(
+		write: CreatedTaskWrite,
+		taskId: string,
+		isDraft: boolean,
+	): Promise<string | undefined> {
+		const references = isDraft
+			? []
+			: vacatedIdCleanupTargets(await this.collectVacatedIdCleanup(taskId)).map((record) => record.id);
+		const state = await this.createdPathState(write);
+		const referenced = references.length ? `${references.join(", ")} 已引用 ${taskId}。` : "";
+		if (state === "replaced") {
+			return `创建 ${taskId} 失败，${write.filePath} 已被替换。${referenced}已保留当前文件和暂存状态，请手动复核。`;
+		}
+		if (state === "missing" && references.length) {
+			const objectId = write.generatedIndexEntries?.[0]?.objectId;
+			const recovery = objectId
+				? `请用 git cat-file blob ${objectId} 查看原文，核对后恢复任务文件。`
+				: "请核对引用并恢复任务文件。";
+			return `创建失败，${referenced}工作区文件缺失：${write.filePath}。未改动暂存区。${recovery}`;
 		}
 
-		const references = taskId
-			? vacatedIdCleanupTargets(await this.collectVacatedIdCleanup(taskId)).map((record) => record.id)
-			: [];
-		const currentContent = await this.readFileIfPresent(write.filePath);
-		const stillOwnsCreatedPath = currentContent?.equals(write.createdContent) ?? false;
-		let workingPathRestored = false;
-		if (currentContent === null) {
-			workingPathRestored = true;
-		} else if (stillOwnsCreatedPath && indexRestored && references.length === 0) {
-			await unlink(write.filePath);
-			workingPathRestored = true;
+		if (
+			write.generatedIndexEntries &&
+			!(await this.git.restoreIndexEntriesIfMatches(write.filePath, write.generatedIndexEntries, []))
+		) {
+			if (state === "missing") {
+				return `创建 ${taskId} 失败，工作区文件缺失：${write.filePath}。暂存状态已变化，未回滚暂存区。manual Git review is required before retrying.`;
+			}
+			return `${referenced}Task creation failed, and Backlog no longer owned the staged entry for ${write.filePath}. The task file and staged Git state were preserved, ${taskId} remains in use, and manual Git review is required before retrying.`;
 		}
-
-		return { indexRestored, workingPathRestored, references };
+		if (state === "missing") return;
+		if (references.length) return `自动提交失败，${referenced}已保留任务文件 ${write.filePath}。请核对后手动提交。`;
+		if (state !== "owned" || (await this.createdPathState(write)) !== "owned") {
+			return `Task creation failed, and cleanup could not safely remove the changed file at ${write.filePath}. Your changes were preserved. Review or remove the preserved file before retrying because ${taskId} remains in use.`;
+		}
+		await unlink(write.filePath);
 	}
 
 	async createTaskFromInput(input: TaskCreateInput, autoCommit?: boolean): Promise<{ task: Task; filePath?: string }> {
@@ -2154,40 +2155,38 @@ export class Core {
 	}
 
 	private async persistCreatedTask(isDraft: boolean, autoCommitEnabled: boolean, prepare: () => Promise<Task>) {
+		await using handles = new AsyncDisposableStack();
 		const { task, write, readiness } = await this.withCreateLock(async () => {
 			const task = await prepare();
 			const readiness = isDraft ? undefined : await checkTaskWrites(this.fs, [task], "create");
 			const targetPath = await this.fs.getTaskWritePath(task, isDraft);
-			const previousIndexEntries = autoCommitEnabled ? await this.git.getIndexEntries(targetPath) : undefined;
-			const filePath = await this.writePreparedTask(task, isDraft);
-			const createdContent = await readFile(filePath);
-			const write: CreatedTaskWrite = {
-				filePath,
-				createdContent,
-				previousIndexEntries,
-			};
-			return {
-				task,
-				readiness,
-				write,
-			};
+			if (autoCommitEnabled && (await this.git.getIndexEntries(targetPath)).length) {
+				if (await Bun.file(targetPath).exists()) throw pathTakenError(targetPath);
+				throw new Error(`无法创建 ${task.id}，${targetPath} 已有暂存记录。请先核对并处理该路径的暂存内容。`);
+			}
+			if (isDraft) task.status = "Draft";
+			normalizeAssignee(task);
+			const write = await this.fs.saveNewTask(task, isDraft);
+			handles.use(write.handle);
+			return { task, readiness, write };
 		});
 
 		try {
-			const savedTask = await this.finalizeCreatedTask(task, write.filePath, isDraft, autoCommitEnabled, write);
+			const savedTask = await this.finalizeCreatedTask(task, write, isDraft, autoCommitEnabled);
 			const result = savedTask ?? task;
 			return {
 				task: readiness?.ids ? { ...result, newlyReadyTaskIds: readiness.ids } : result,
 				filePath: write.filePath,
 			};
 		} catch (error) {
-			let rollback: CreatedTaskRollbackResult;
+			let warning: string | undefined;
 			try {
-				rollback = isDraft
-					? await this.rollbackCreatedTask(write)
+				const rollback = () => this.rollbackCreatedTask(write, task.id, isDraft);
+				warning = isDraft
+					? await rollback()
 					: await this.fs.withTaskLock(
 							{ id: task.id, filePath: write.filePath },
-							() => this.withCreateLock(() => this.rollbackCreatedTask(write, task.id)),
+							() => this.withCreateLock(rollback),
 							"createRollback",
 						);
 				await this.contentStore?.refreshTasks();
@@ -2195,23 +2194,7 @@ export class Core {
 				const message = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
 				throw new Error(`Task creation failed and cleanup also failed: ${message}`, { cause: error });
 			}
-			if (!rollback.workingPathRestored || !rollback.indexRestored) {
-				if (!rollback.indexRestored) {
-					throw new Error(
-						`Task creation failed, and Backlog no longer owned the staged entry for ${write.filePath}. The task file and staged Git state were preserved, ${task.id} remains in use, and manual Git review is required before retrying.`,
-						{ cause: error },
-					);
-				}
-				if (rollback.references?.length)
-					throw new Error(
-						`自动提交失败，${rollback.references.join(", ")} 已引用 ${task.id}，已保留任务文件 ${write.filePath}。请核对后手动提交。`,
-						{ cause: error },
-					);
-				throw new Error(
-					`Task creation failed, and cleanup could not safely remove the changed file at ${write.filePath}. Your changes were preserved. Review or remove the preserved file before retrying because ${task.id} remains in use.`,
-					{ cause: error },
-				);
-			}
+			if (warning) throw new Error(warning, { cause: error });
 			throw error;
 		}
 	}

@@ -353,7 +353,7 @@ it("进行中允许补录和重排未完成前置，仍拒绝非法图和完成"
 	await expect(core.updateTaskFromInput(c.id, { dependencies: [b.id] }, false)).rejects.toThrow(/cycle/);
 	await expect(edit(b.id, "Done")).rejects.toThrow(/M0-003.*M0-001/);
 });
-for (const action of ["引用", "编辑", "清理"]) {
+for (const action of ["引用", "引用后删除", "编辑", "清理"]) {
 	it(`真实提交钩子失败后安全处理${action}`, async () => {
 		await $`git add backlog`.cwd(root).quiet();
 		await $`git commit -m initial`.cwd(root).quiet();
@@ -361,7 +361,15 @@ for (const action of ["引用", "编辑", "清理"]) {
 		await mkdir(hooks, { recursive: true });
 		await writeFile(
 			join(hooks, "pre-commit"),
-			"#!/bin/sh\necho start > hook-started\nfor i in $(seq 1 150); do test -f hook-release && exit 1; sleep 0.03; done\nexit 1\n",
+			`#!/bin/sh
+set -e
+echo start > hook-started
+for i in $(seq 1 150); do test -f hook-release && break; sleep 0.03; done
+if test -f hook-delete; then
+	for file in backlog/tasks/*/M0-001.md; do rm "\${file:?}"; done
+fi
+exit 1
+`,
 			{ mode: 0o700 },
 		);
 		const creation = core
@@ -378,9 +386,14 @@ for (const action of ["引用", "编辑", "清理"]) {
 				14,
 				30,
 			);
-			if (action === "引用") {
+			if (action === "引用" || action === "引用后删除") {
 				const r = await cli("task", "create", "下游", "-m", "m-0", "--dep", "M0-001", "-s", "In Progress");
 				expect(r.exitCode).toBe(0);
+				if (action === "引用后删除") {
+					const path = (await core.fs.loadTask("M0-001"))?.filePath;
+					if (!path) throw Error("前置任务文件缺失");
+					await writeFile(join(root, "hook-delete"), await readFile(path));
+				}
 			} else if (action === "编辑") {
 				await new Core(root).updateTaskFromInput("M0-001", { title: "后续编辑" }, false);
 			}
@@ -391,6 +404,22 @@ for (const action of ["引用", "编辑", "清理"]) {
 		const failure = await creation;
 		expect(failure).not.toBe("");
 		const task = await core.fs.loadTask("M0-001");
+		if (action === "引用后删除") {
+			expect(task).toBeNull();
+			expect(await core.fs.loadTask("M0-002")).toMatchObject({ dependencies: ["M0-001"], status: "In Progress" });
+			const path = (await $`git -c core.quotePath=false diff --cached --name-only`.cwd(root).text()).trim();
+			expect(path).toMatch(/\/M0-001\.md$/);
+			const original = await readFile(join(root, "hook-delete"), "utf8");
+			expect(await $`git show :${path}`.cwd(root).text()).toBe(original);
+			const blob = (await $`git rev-parse :${path}`.cwd(root).text()).trim();
+			expect(failure).toContain(`git cat-file blob ${blob}`);
+			expect(await $`git cat-file blob ${blob}`.cwd(root).text()).toBe(original);
+			expect(failure).toContain("M0-001");
+			expect(failure).toContain("M0-002");
+			expect(failure).toContain("工作区文件缺失");
+			expect(failure).toContain("恢复");
+			return;
+		}
 		if (action === "引用") {
 			expect(task?.status).toBe("Done");
 			expect(failure).toContain("M0-002");
