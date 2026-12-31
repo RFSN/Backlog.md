@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdir } from "node:fs/promises";
 import { $ } from "bun";
 import { Core } from "../core/backlog.ts";
 import { isTaskLockError, taskLockErrorMessage } from "../file-system/operations.ts";
@@ -8,7 +7,13 @@ import { TaskHandlers } from "../mcp/tools/tasks/handlers.ts";
 import { BacklogServer } from "../server/index.ts";
 import type { Task } from "../types/index.ts";
 import { getTestCliPath } from "./test-cli.ts";
-import { createUniqueTestDir, initializeFilesystemTestProject, retry, safeCleanup, withTimeout } from "./test-utils.ts";
+import {
+	createTestDirOutsideRepository,
+	initializeFilesystemTestProject,
+	retry,
+	safeCleanup,
+	withTimeout,
+} from "./test-utils.ts";
 
 const CLI_PATH = getTestCliPath();
 const CONTENDED_ID = "TASK-1";
@@ -39,8 +44,7 @@ describe("atomic task editing", () => {
 		originalGlobalLockEnv = process.env.USE_GLOBAL_TASK_ID_LOCK;
 		delete process.env.USE_GLOBAL_TASK_ID_LOCK;
 
-		testDir = createUniqueTestDir("atomic-task-edit");
-		await mkdir(testDir, { recursive: true });
+		testDir = await createTestDirOutsideRepository("atomic-task-edit");
 		setup = new Core(testDir);
 		await initializeFilesystemTestProject(setup, "Atomic Edit Test");
 	});
@@ -55,8 +59,20 @@ describe("atomic task editing", () => {
 		await safeCleanup(testDir);
 	});
 
+	async function saveLegacyTask(id: string, title: string) {
+		await setup.fs.saveTask({
+			id,
+			title,
+			status: "To Do",
+			createdDate: "2025-06-08",
+			assignee: [],
+			labels: [],
+			dependencies: [],
+		});
+	}
+
 	async function createContendedTask(): Promise<Task> {
-		await setup.createTaskFromInput({ title: "Shared Task" }, false);
+		await saveLegacyTask(CONTENDED_ID, "Shared Task");
 		const task = await setup.fs.loadTask(CONTENDED_ID);
 		if (!task) throw new Error(`${CONTENDED_ID} missing during test setup`);
 		return task;
@@ -70,9 +86,6 @@ describe("atomic task editing", () => {
 	it("never silently loses a concurrent edit: winners land, losers fail loudly", async () => {
 		await createContendedTask();
 
-		// Every Core has its own ContentStore, so these race like separate processes: without
-		// serialization each one mutates the same pre-write snapshot, every caller is told the
-		// edit succeeded, and all but one label disappear from the file.
 		const writerCount = 6;
 		const labels = Array.from({ length: writerCount }, (_, index) => `label-${index + 1}`);
 		const writers = labels.map((label) => ({ label, core: new Core(testDir) }));
@@ -88,30 +101,24 @@ describe("atomic task editing", () => {
 		const succeeded = labels.filter((_, index) => outcomes[index]?.status === "fulfilled");
 		expect(succeeded.length).toBeGreaterThanOrEqual(1);
 
-		// Nothing waits, merges, or retries: a loser fails immediately with an actionable message.
 		for (const outcome of outcomes) {
 			if (outcome.status === "fulfilled") continue;
 			expect(isTaskLockError(outcome.reason)).toBe(true);
 			expect((outcome.reason as Error).message).toBe(CONTENTION_MESSAGE);
 		}
 
-		// The file matches exactly the writers that were told they succeeded — no more, no less.
 		expect(await finalLabels()).toEqual([...succeeded].sort());
 	});
 
 	it("never silently loses an edit that races a demotion to Draft", async () => {
 		await createContendedTask();
 
-		// Demotion is reachable with status "Draft" from the web PUT and MCP task_edit. Holding
-		// the create lock parks the demote inside its draft-id allocation, the window where an
-		// unprotected demote used to apply its own pre-lock snapshot over a concurrent edit.
 		const createLockEntered = createDeferred<void>();
 		const releaseCreateLock = createDeferred<void>();
 		const heldCreateLock = setup.fs.withCreateLock(async () => {
 			createLockEntered.resolve();
 			await releaseCreateLock.promise;
 		});
-		await withTimeout(createLockEntered.promise, "the create lock to be held", 5_000);
 
 		const demoter = new Core(testDir);
 		const editor = new Core(testDir);
@@ -122,9 +129,15 @@ describe("atomic task editing", () => {
 			return await originalWithCreateLock(fn);
 		}) as typeof demoter.withCreateLock;
 
+		let demotion: Promise<Task> | undefined;
 		try {
-			const demotion = demoter.updateTaskFromInput(CONTENDED_ID, { status: "Draft" }, false);
-			await withTimeout(demoteReachedCreateLock.promise, "the demote to reach the create lock", 5_000);
+			await withTimeout(Promise.race([createLockEntered.promise, heldCreateLock]), "the create lock to be held", 5_000);
+			demotion = demoter.updateTaskFromInput(CONTENDED_ID, { status: "Draft" }, false);
+			await withTimeout(
+				Promise.race([demoteReachedCreateLock.promise, demotion]),
+				"the demote to reach the create lock",
+				5_000,
+			);
 
 			const editOutcome = await editor.updateTaskFromInput(CONTENDED_ID, { addLabels: ["racer"] }, false).then(
 				() => null,
@@ -137,16 +150,15 @@ describe("atomic task editing", () => {
 			const draft = await setup.fs.loadDraft("DRAFT-1");
 			expect(draft?.status).toBe("Draft");
 			if (editOutcome === null) {
-				// If the edit was told it succeeded, the demoted draft must carry it.
 				expect(draft?.labels ?? []).toContain("racer");
 			} else {
-				// Otherwise it must have failed loudly rather than being silently dropped.
 				expect(isTaskLockError(editOutcome)).toBe(true);
 				expect((editOutcome as Error).message).toBe(CONTENTION_MESSAGE);
 				expect(draft?.labels ?? []).not.toContain("racer");
 			}
 		} finally {
 			releaseCreateLock.resolve();
+			await Promise.allSettled([heldCreateLock, demotion]);
 			demoter.disposeContentStore();
 			editor.disposeContentStore();
 		}
@@ -162,8 +174,6 @@ describe("atomic task editing", () => {
 		});
 		await withTimeout(lockEntered.promise, "the lock to be held", 5_000);
 
-		// MCP task_edit with status "Draft" calls demoteTaskWithUpdates directly, skipping
-		// updateTaskFromInput, so the lock has to live in the demote itself.
 		const other = new Core(testDir);
 		try {
 			await expect(other.editTaskOrDraft(CONTENDED_ID, { status: "Draft" }, false)).rejects.toThrow(CONTENTION_MESSAGE);
@@ -199,16 +209,18 @@ describe("atomic task editing", () => {
 	});
 
 	it("keeps concurrent edits of different tasks independent", async () => {
-		await setup.createTaskFromInput({ title: "Task A" }, false);
-		await setup.createTaskFromInput({ title: "Task B" }, false);
+		await saveLegacyTask("TASK-1", "Task A");
+		await saveLegacyTask("TASK-2", "Task B");
 
 		const first = new Core(testDir);
 		const second = new Core(testDir);
 		try {
-			await Promise.all([
+			const edits = [
 				first.updateTaskFromInput("TASK-1", { addLabels: ["alpha"] }, false),
 				second.updateTaskFromInput("TASK-2", { addLabels: ["beta"] }, false),
-			]);
+			];
+			await Promise.allSettled(edits);
+			await Promise.all(edits);
 		} finally {
 			first.disposeContentStore();
 			second.disposeContentStore();
@@ -223,7 +235,6 @@ describe("atomic task editing", () => {
 		const lockEntered = createDeferred<void>();
 		const releaseLock = createDeferred<void>();
 
-		// The lock lives on the filesystem, so a completely separate backlog process sees it.
 		const heldLock = setup.fs.withTaskLock(task, async () => {
 			lockEntered.resolve();
 			await releaseLock.promise;
@@ -241,7 +252,6 @@ describe("atomic task editing", () => {
 		expect(`${blocked.stderr.toString()}${blocked.stdout.toString()}`).toContain(CONTENTION_MESSAGE);
 		expect(await finalLabels()).toEqual([]);
 
-		// Once the holder is done the same command succeeds, so nothing is left wedged.
 		const retried = await $`bun ${CLI_PATH} task edit ${CONTENDED_ID} --add-label retried`
 			.cwd(testDir)
 			.quiet()
@@ -251,13 +261,11 @@ describe("atomic task editing", () => {
 	});
 
 	it("survives parallel CLI processes editing the same task", async () => {
-		// Filler tasks widen each process's read phase so the read-modify-write windows really
-		// overlap; without them bun's startup variance usually serializes the racers by accident.
 		for (let index = 0; index < 40; index += 1) {
-			await setup.createTaskFromInput({ title: `Filler ${index + 1}` }, false);
+			await saveLegacyTask(`TASK-${index + 1}`, `Filler ${index + 1}`);
 		}
 		const sharedId = "TASK-41";
-		await setup.createTaskFromInput({ title: "Shared Task" }, false);
+		await saveLegacyTask(sharedId, "Shared Task");
 
 		const jobCount = 6;
 		const labels = Array.from({ length: jobCount }, (_, index) => `cli-${index + 1}`);
@@ -375,29 +383,32 @@ describe("atomic task editing", () => {
 		}
 	});
 
-	it("bypasses the task lock when the legacy escape hatch is set", async () => {
+	it("旧配置关闭全局锁时仍拒绝并发编辑，释放后允许重试", async () => {
 		const task = await createContendedTask();
 		process.env.USE_GLOBAL_TASK_ID_LOCK = "false";
-
-		const bothEntered = createDeferred<void>();
-		const releaseBoth = createDeferred<void>();
-		let entries = 0;
-		const enter = async (value: string): Promise<string> => {
-			entries += 1;
-			if (entries === 2) bothEntered.resolve();
-			await releaseBoth.promise;
-			return value;
-		};
-
-		const operations = Promise.all([
-			setup.fs.withTaskLock(task, () => enter("first")),
-			setup.fs.withTaskLock(task, () => enter("second")),
-		]);
+		const entered = createDeferred<void>();
+		const release = createDeferred<void>();
+		const writes: string[] = [];
+		const first = setup.fs.withTaskLock(task, async () => {
+			writes.push("first");
+			entered.resolve();
+			await release.promise;
+			return "first";
+		});
+		const second = () =>
+			setup.fs.withTaskLock(task, async () => {
+				writes.push("second");
+				return "second";
+			});
 		try {
-			await withTimeout(bothEntered.promise, "both operations to enter without serialization", 250);
+			await withTimeout(Promise.race([entered.promise, first]), "首次编辑持锁", 250);
+			await expect(second()).rejects.toThrow(CONTENTION_MESSAGE);
+			expect(writes).toEqual(["first"]);
 		} finally {
-			releaseBoth.resolve();
+			release.resolve();
+			await first;
 		}
-		expect(await operations).toEqual(["first", "second"]);
+		expect([await first, await second()]).toEqual(["first", "second"]);
+		expect(writes).toEqual(["first", "second"]);
 	});
 });
