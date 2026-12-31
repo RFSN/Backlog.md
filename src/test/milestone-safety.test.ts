@@ -11,14 +11,13 @@ import { BacklogServer } from "../server/index.ts";
 import { createTaskComposerValues, openTaskComposer, toTaskCreateInput } from "../ui/components/task-composer.ts";
 import { createScreen } from "../ui/tui.ts";
 import { getTestCliPath } from "./test-cli.ts";
-import { createUniqueTestDir, initializeTestProject, safeCleanup } from "./test-utils.ts";
+import { createTestDirOutsideRepository, initializeTestProject, safeCleanup } from "./test-utils.ts";
 
 let root: string;
 let core: Core;
-const create = () => core.createTaskFromInput({ title: "首项", milestone: "m-0" }, false);
+const create = () => core.createTaskFromInput({ title: "首项", milestone: "m-0", dependencies: [] }, false);
 beforeEach(async () => {
-	root = createUniqueTestDir("scope-safety");
-	await mkdir(root, { recursive: true });
+	root = await createTestDirOutsideRepository("scope-safety");
 	await $`git init -b main`.cwd(root).quiet();
 	core = new Core(root);
 	await initializeTestProject(core, "分号");
@@ -72,7 +71,7 @@ it("未提交的兄弟树归档文件与里程碑按文件名、正文同时占�
 });
 it("损坏的重复记录不能被展示列表隐藏", async () => {
 	await Bun.write(join(core.fs.milestonesDir, "m-0 - broken.md"), "---\nid: m-0\ntitle: B\ndue_date: xxx\n---\n");
-	await expect(create()).rejects.toThrow();
+	await expect(create()).rejects.toThrow("里程碑");
 	expect(await core.fs.listTasks()).toHaveLength(0);
 });
 it("草稿编辑与晋升拒绝歧义及非法别名，原文不变", async () => {
@@ -83,7 +82,7 @@ it("草稿编辑与晋升拒绝歧义及非法别名，原文不变", async () =
 	const before = await source.text();
 	const cli = getTestCliPath();
 	const id = draft.task.id;
-	const promotion = await $`bun ${cli} draft promote ${id}`.cwd(root).quiet().nothrow();
+	const promotion = await $`bun ${cli} draft promote ${id} --no-deps`.cwd(root).quiet().nothrow();
 	expect(promotion.exitCode).not.toBe(0);
 	expect(promotion.stderr.toString()).toContain("draft edit");
 	expect(await source.text()).toBe(before);
@@ -95,12 +94,16 @@ it("草稿编辑与晋升拒绝歧义及非法别名，原文不变", async () =
 		if (!config) throw Error("配置缺失");
 		registerTaskTools(server, config);
 		await web.start(0, false);
-		const promote = await fetch(`http://127.0.0.1:${web.getPort()}/api/drafts/${id}/promote`, { method: "POST" });
+		const promote = await fetch(`http://127.0.0.1:${web.getPort()}/api/drafts/${id}/promote`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ dependencies: [] }),
+		});
 		expect(promote.status).toBe(400);
 		expect(await promote.text()).toContain("draft edit");
 		expect(await source.text()).toBe(before);
 		for (const milestone of ["首版", "m-00", "0"]) {
-			const args = { id, status: "To Do", milestone };
+			const args = { id, status: "To Do", milestone, dependencies: [] };
 			expect((await server.testInterface.callTool({ params: { name: "task_edit", arguments: args } })).isError).toBe(
 				true,
 			);
@@ -124,10 +127,15 @@ it("向导与看板提交所选完整编号", async () => {
 		statuses: ["To Do"],
 		milestones,
 		initialTitle: "测试",
-		promptImpl: async (q) => ({ [q.name]: q.name === "milestone" ? "m-0" : (q.initial ?? "") }),
+		promptImpl: async (q) => {
+			if (q.name === "dependencies") return { dependencies: "--no-deps" };
+			return { [q.name]: q.name === "milestone" ? "m-0" : (q.initial ?? "") };
+		},
 	});
 	expect(input?.milestone).toBe("m-0");
-	const values = { ...createTaskComposerValues(["To Do"]), title: "测试", milestone: "m-0" };
+	expect(input?.dependencies).toEqual([]);
+	const values = { ...createTaskComposerValues(["To Do"]), title: "测试", milestone: "m-0", dependencies: [] };
+	expect(toTaskCreateInput(values).dependencies).toEqual([]);
 	expect(toTaskCreateInput(values).milestone).toBe("m-0");
 });
 it("纯号修复校验旧预览并在第二次安装失败时回滚", async () => {
@@ -200,8 +208,8 @@ it("仅已知分支跨批读取带中文的任务正文", async () => {
 });
 it("无法枚举引用时不写任务及里程碑", async () => {
 	await Bun.write(join(root, ".git/refs/remotes/origin/broken"), "broken\n");
-	await expect(create()).rejects.toThrow();
-	await expect(core.fs.createMilestone("无效")).rejects.toThrow();
+	await expect(create()).rejects.toThrow("refs/remotes/origin/broken");
+	await expect(core.fs.createMilestone("无效")).rejects.toThrow("refs/remotes/origin/broken");
 	expect(await core.fs.listTasks()).toHaveLength(0);
 	expect(await core.fs.listMilestones()).toHaveLength(1);
 });
@@ -213,7 +221,7 @@ it("纯号子任务与带标题的父任务都保留文件名", async () => {
 	await rename(filePath, named);
 	await core.updateTaskFromInput("M0-001", { title: "更新" }, false);
 	expect(await Bun.file(named).exists()).toBe(true);
-	const child = await core.createTaskFromInput({ title: "子任务", parentTaskId: "M0-001" }, false);
+	const child = await core.createTaskFromInput({ title: "子任务", parentTaskId: "M0-001", dependencies: [] }, false);
 	expect(basename(child.filePath ?? "")).toBe("M0-001.01.md");
 	expect((await core.fs.loadTask("M0-001.01"))?.title).toBe("子任务");
 });
@@ -254,7 +262,12 @@ it("看板键盘提交时按完整编号区分重名里程碑", async () => {
 		expect(list.items.map((item: { content: string }) => item.content)).toEqual(["m-0 · 首版", "m-1 · 首版"]);
 		list.select(1);
 		picker.emit("key enter", "\r", { name: "enter", full: "enter" });
-		expect(await result).toMatchObject({ id: "M1-001", milestone: "m-1", title: "看板标题" });
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const dependencies = focused();
+		dependencies.emit("key space", " ", { name: "space", full: "space" });
+		dependencies.emit("key enter", "\r", { name: "enter", full: "enter" });
+		expect(await result).toMatchObject({ id: "M1-001", milestone: "m-1", title: "看板标题", dependencies: [] });
 	} finally {
 		screen.destroy();
 	}
@@ -283,9 +296,18 @@ it("完整记录创建时保留历史状态、日期和负责人，忽略传入�
 	expect(await core.fs.listTasks()).toHaveLength(1);
 });
 it("并发晋升串行分号", async () => {
-	const drafts = await Promise.all(
+	const drafts = await Promise.allSettled(
 		["甲", "乙"].map((title) => core.createTaskFromInput({ title, status: "Draft", milestone: "m-0" }, false)),
 	);
-	await Promise.all(drafts.map((d) => core.promoteDraft(d.task.id, false)));
+	const ids = drafts.map((draft) => {
+		if (draft.status === "rejected") throw draft.reason;
+		return draft.value.task.id;
+	});
+	const promotions = await Promise.allSettled(ids.map((id) => core.promoteDraft(id, false, [])));
+	for (const promotion of promotions) {
+		if (promotion.status === "rejected") throw promotion.reason;
+		expect(promotion.value).toBe(true);
+	}
 	expect((await core.fs.listTasks()).map((t) => t.id).sort()).toEqual(["M0-001", "M0-002"]);
+	expect(await core.fs.listDrafts()).toEqual([]);
 });

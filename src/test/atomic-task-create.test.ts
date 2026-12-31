@@ -55,161 +55,108 @@ describe("atomic task creation", () => {
 		await rm(testDir, { recursive: true, force: true });
 	});
 
-	it("serializes create-time writes and assigns unique ids by default", async () => {
+	async function raceWrites<T>(
+		store: "saveTask" | "saveDraft",
+		startFirst: (core: Core) => Promise<T>,
+		startSecond: (core: Core) => Promise<T>,
+	) {
 		const first = new Core(testDir);
 		const second = new Core(testDir);
-		const firstEnteredSave = createDeferred<void>();
-		const releaseFirstSave = createDeferred<void>();
-		const secondEnteredSave = createDeferred<void>();
-		let saveEntries = 0;
-
-		const patchSaveTask = (core: Core) => {
-			const original = core.fs.saveTask.bind(core.fs);
-			core.fs.saveTask = (async (task: Task): Promise<string> => {
-				saveEntries += 1;
-				if (task.title === "Alpha") {
-					firstEnteredSave.resolve();
-					await releaseFirstSave.promise;
-				}
-				if (task.title === "Beta") {
-					secondEnteredSave.resolve();
-				}
-				return await original(task);
-			}) as typeof core.fs.saveTask;
+		const firstSaving = createDeferred<void>();
+		const release = createDeferred<void>();
+		const secondWaiting = createDeferred<void>();
+		const writes: string[] = [];
+		const saveFirst = first.fs[store].bind(first.fs);
+		const saveSecond = second.fs[store].bind(second.fs);
+		first.fs[store] = async (task: Task) => {
+			writes.push("first");
+			firstSaving.resolve();
+			await release.promise;
+			return saveFirst(task);
+		};
+		second.fs[store] = async (task: Task) => {
+			writes.push("second");
+			return saveSecond(task);
+		};
+		const acquire = second.withCreateLock.bind(second);
+		second.withCreateLock = async (fn) => {
+			secondWaiting.resolve();
+			return acquire(fn);
 		};
 
-		patchSaveTask(first);
-		patchSaveTask(second);
-
-		const firstCreate = first.createTaskFromInput({ title: "Alpha" }, false);
-		await firstEnteredSave.promise;
-
-		const secondCreate = second.createTaskFromInput({ title: "Beta" }, false);
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(saveEntries).toBe(1);
-
-		releaseFirstSave.resolve();
-		const [createdA, createdB] = await Promise.all([firstCreate, secondCreate]);
-		await secondEnteredSave.promise;
-
-		expect(new Set([createdA.task.id, createdB.task.id]).size).toBe(2);
-		expect([createdA.task.id, createdB.task.id].sort()).toEqual(["TASK-1", "TASK-2"]);
-	});
-
-	it("internally bypasses create-lock serialization when the global lock is disabled by the legacy escape hatch", async () => {
-		process.env.USE_GLOBAL_TASK_ID_LOCK = "false";
-
-		const first = new Core(testDir);
-		const second = new Core(testDir);
-		const bothEntered = createDeferred<void>();
-		const releaseBoth = createDeferred<void>();
-		let entries = 0;
-		const enter = async (value: string): Promise<string> => {
-			entries += 1;
-			if (entries === 2) bothEntered.resolve();
-			await releaseBoth.promise;
-			return value;
-		};
-
-		const firstOperation = first.fs.withCreateLock(() => enter("first"));
-		const secondOperation = second.fs.withCreateLock(() => enter("second"));
-		const outcomesPromise = Promise.allSettled([firstOperation, secondOperation]);
-		let outcomes: PromiseSettledResult<string>[];
-
+		const initial = startFirst(first);
+		const pending = [initial];
 		try {
-			await expectResolvesWithin(bothEntered.promise, 250, "both operations should enter without serialization");
-			expect(entries).toBe(2);
+			await withTimeout(Promise.race([firstSaving.promise, initial]), "首次保存", 5000);
+			expect(writes).toEqual(["first"]);
+			const next = startSecond(second);
+			pending.push(next);
+			await withTimeout(Promise.race([secondWaiting.promise, next]), "第二次申请创建锁", 5000);
+			await expect(second.fs.withCreateLock(async () => "unexpected", { timeoutMs: 0 })).rejects.toThrow(
+				CREATE_LOCK_ERROR_MESSAGE,
+			);
+			expect(writes).toEqual(["first"]);
+			release.resolve();
+			const results = await Promise.all(pending);
+			expect(writes).toEqual(["first", "second"]);
+			return results;
 		} finally {
-			releaseBoth.resolve();
-			outcomes = await outcomesPromise;
+			release.resolve();
+			await Promise.allSettled(pending);
+			first.disposeContentStore();
+			second.disposeContentStore();
 		}
+	}
 
-		expect(outcomes).toEqual([
-			{ status: "fulfilled", value: "first" },
-			{ status: "fulfilled", value: "second" },
+	async function verifySerializedCreation() {
+		await new Core(testDir).fs.createMilestone("首版");
+		const results = await raceWrites(
+			"saveTask",
+			(core) => core.createTaskFromInput({ title: "Alpha", milestone: "m-0", dependencies: [] }, false),
+			(core) => core.createTaskFromInput({ title: "Beta", milestone: "m-0", dependencies: [] }, false),
+		);
+		const ids = results.map(({ task }) => task.id);
+		expect(new Set(ids).size).toBe(2);
+		expect(ids).toEqual(["M0-001", "M0-002"]);
+		expect((await new Core(testDir).fs.listTasks()).map(({ id, title }) => [id, title])).toEqual([
+			["M0-001", "Alpha"],
+			["M0-002", "Beta"],
 		]);
+	}
+
+	it("serializes create-time writes and assigns unique ids by default", verifySerializedCreation);
+
+	it("旧配置关闭全局锁时创建仍串行且编号唯一", async () => {
+		process.env.USE_GLOBAL_TASK_ID_LOCK = "false";
+		await verifySerializedCreation();
 	});
 
 	it("assigns unique ids when two draft promotions race", async () => {
 		const setup = new Core(testDir);
-		await setup.createTaskFromInput({ title: "Draft A", status: "Draft" }, false);
-		await setup.createTaskFromInput({ title: "Draft B", status: "Draft" }, false);
-
-		const first = new Core(testDir);
-		const second = new Core(testDir);
-		const firstEnteredSave = createDeferred<void>();
-		const releaseFirstSave = createDeferred<void>();
-		let saveEntries = 0;
-
-		const patchSaveTask = (core: Core) => {
-			const original = core.fs.saveTask.bind(core.fs);
-			core.fs.saveTask = (async (task: Task): Promise<string> => {
-				saveEntries += 1;
-				if (task.title === "Draft A") {
-					firstEnteredSave.resolve();
-					await releaseFirstSave.promise;
-				}
-				return await original(task);
-			}) as typeof core.fs.saveTask;
-		};
-
-		patchSaveTask(first);
-		patchSaveTask(second);
-
-		const promoteA = first.promoteDraft("draft-1", false);
-		await firstEnteredSave.promise;
-
-		const promoteB = second.promoteDraft("draft-2", false);
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(saveEntries).toBe(1);
-
-		releaseFirstSave.resolve();
-		await Promise.all([promoteA, promoteB]);
-
+		await setup.fs.createMilestone("首版");
+		await setup.createTaskFromInput({ title: "Draft A", status: "Draft", milestone: "m-0" }, false);
+		await setup.createTaskFromInput({ title: "Draft B", status: "Draft", milestone: "m-0" }, false);
+		const promoted = await raceWrites(
+			"saveTask",
+			(core) => core.promoteDraft("draft-1", false, []),
+			(core) => core.promoteDraft("draft-2", false, []),
+		);
+		expect(promoted).toEqual([true, true]);
 		const tasks = await setup.fs.listTasks();
-		expect(tasks.map((task) => task.id)).toEqual(["TASK-1", "TASK-2"]);
+		expect(tasks.map((task) => task.id)).toEqual(["M0-001", "M0-002"]);
 		expect(tasks.map((task) => task.title)).toEqual(["Draft A", "Draft B"]);
 	});
 
 	it("assigns unique ids when two task demotions race", async () => {
 		const setup = new Core(testDir);
-		await setup.createTaskFromInput({ title: "Task A" }, false);
-		await setup.createTaskFromInput({ title: "Task B" }, false);
-
-		const first = new Core(testDir);
-		const second = new Core(testDir);
-		const firstEnteredSave = createDeferred<void>();
-		const releaseFirstSave = createDeferred<void>();
-		let saveEntries = 0;
-
-		const patchSaveDraft = (core: Core) => {
-			const original = core.fs.saveDraft.bind(core.fs);
-			core.fs.saveDraft = (async (task: Task): Promise<string> => {
-				saveEntries += 1;
-				if (task.title === "Task A") {
-					firstEnteredSave.resolve();
-					await releaseFirstSave.promise;
-				}
-				return await original(task);
-			}) as typeof core.fs.saveDraft;
-		};
-
-		patchSaveDraft(first);
-		patchSaveDraft(second);
-
-		const demoteA = first.demoteTask("task-1", false);
-		await firstEnteredSave.promise;
-
-		const demoteB = second.demoteTask("task-2", false);
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(saveEntries).toBe(1);
-
-		releaseFirstSave.resolve();
-		await Promise.all([demoteA, demoteB]);
-
+		await setup.fs.createMilestone("首版");
+		await setup.createTaskFromInput({ title: "Task A", milestone: "m-0", dependencies: [] }, false);
+		await setup.createTaskFromInput({ title: "Task B", milestone: "m-0", dependencies: [] }, false);
+		await raceWrites(
+			"saveDraft",
+			(core) => core.demoteTask("M0-001", false),
+			(core) => core.demoteTask("M0-002", false),
+		);
 		const drafts = await setup.fs.listDrafts();
 		expect(drafts.map((draft) => draft.id)).toEqual(["DRAFT-1", "DRAFT-2"]);
 		expect(drafts.map((draft) => draft.title)).toEqual(["Task A", "Task B"]);
@@ -236,21 +183,27 @@ describe("atomic task creation", () => {
 			return await originalWrite(...args);
 		}) as typeof Bun.write;
 
+		const firstCreate = first.fs.createMilestone("Alpha Milestone");
+		const pending = [firstCreate];
 		try {
-			const firstCreate = first.fs.createMilestone("Alpha Milestone");
-			await expectResolvesWithin(firstEnteredWrite.promise, 250, "first milestone create should reach Bun.write");
-
+			await expectResolvesWithin(
+				Promise.race([firstEnteredWrite.promise, firstCreate]),
+				250,
+				"first milestone create should reach Bun.write",
+			);
+			expect(writeEntries).toBe(1);
 			const secondCreate = second.fs.createMilestone("Beta Milestone");
+			pending.push(secondCreate);
 			await Promise.resolve();
 			await Promise.resolve();
 			expect(writeEntries).toBe(1);
-
 			releaseFirstWrite.resolve();
 			const [createdA, createdB] = await Promise.all([firstCreate, secondCreate]);
-
 			expect(new Set([createdA.id, createdB.id]).size).toBe(2);
 			expect([createdA.id, createdB.id].sort()).toEqual(["m-0", "m-1"]);
 		} finally {
+			releaseFirstWrite.resolve();
+			await Promise.allSettled(pending);
 			Bun.write = originalWrite;
 		}
 	});
@@ -267,17 +220,18 @@ describe("atomic task creation", () => {
 			},
 			{ timeoutMs: 5_000, retryDelayMs: 25, staleMs: 5_000 },
 		);
-		await lockEntered.promise;
-
-		await expect(
-			core.fs.withCreateLock(async () => undefined, {
-				timeoutMs: 100,
-				retryDelayMs: 25,
-				staleMs: 5_000,
-			}),
-		).rejects.toThrow(CREATE_LOCK_ERROR_MESSAGE);
-
-		releaseLock.resolve();
-		await heldLock;
+		try {
+			await Promise.race([lockEntered.promise, heldLock]);
+			await expect(
+				core.fs.withCreateLock(async () => undefined, {
+					timeoutMs: 100,
+					retryDelayMs: 25,
+					staleMs: 5_000,
+				}),
+			).rejects.toThrow(CREATE_LOCK_ERROR_MESSAGE);
+		} finally {
+			releaseLock.resolve();
+			await heldLock;
+		}
 	});
 });
