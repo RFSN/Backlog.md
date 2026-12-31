@@ -255,16 +255,20 @@ describe("task wizard", () => {
 			implementationNotes: "",
 			references: "",
 			documentation: "",
-			dependencies: "",
+			dependencies: ["", "--no-deps"],
+			milestone: "m-0",
 		});
 
 		const input = await runTaskCreateWizard({
+			milestones: [{ id: "m-0", title: "首版" }],
 			statuses: ["To Do", "In Progress", "Done"],
 			promptImpl: prompt,
 		});
 
 		expect(input).not.toBeNull();
 		expect(input?.title).toBe("Validated title");
+		expect(input?.milestone).toBe("m-0");
+		expect(input?.dependencies).toEqual([]);
 		expect(input?.status).toBe("To Do");
 	});
 
@@ -425,10 +429,12 @@ describe("task wizard", () => {
 			implementationNotes: "",
 			references: "",
 			documentation: "",
-			dependencies: "",
+			dependencies: ["", "--no-deps"],
+			milestone: "m-0",
 		});
 
 		const input = await runTaskCreateWizard({
+			milestones: [{ id: "m-0", title: "首版" }],
 			statuses: ["To Do", "In Progress", "Done"],
 			projects: ["Web", "API"],
 			promptImpl: prompt,
@@ -436,6 +442,8 @@ describe("task wizard", () => {
 
 		expect(input).not.toBeNull();
 		expect(input?.project).toBe("Web");
+		expect(input?.milestone).toBe("m-0");
+		expect(input?.dependencies).toEqual([]);
 	});
 
 	it("clears an existing project when None is selected", async () => {

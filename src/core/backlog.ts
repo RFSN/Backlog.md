@@ -2185,8 +2185,10 @@ export class Core {
 			try {
 				rollback = isDraft
 					? await this.rollbackCreatedTask(write)
-					: await this.fs.withTaskLock({ id: task.id, filePath: write.filePath }, () =>
-							this.withCreateLock(() => this.rollbackCreatedTask(write, task.id)),
+					: await this.fs.withTaskLock(
+							{ id: task.id, filePath: write.filePath },
+							() => this.withCreateLock(() => this.rollbackCreatedTask(write, task.id)),
+							"createRollback",
 						);
 				await this.contentStore?.refreshTasks();
 			} catch (rollbackError) {
