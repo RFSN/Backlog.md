@@ -1,4 +1,5 @@
-import { lstat, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstatSync, renameSync, unlinkSync } from "node:fs";
+import { copyFile, lstat, mkdtemp, mkdtempDisposable, open, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { $ } from "bun";
@@ -470,25 +471,44 @@ export class GitOperations {
 		if (!context || !(await this.isRepository(context.repoRoot))) {
 			return false;
 		}
-		const currentEntries = await this.getIndexEntries(filePath);
-		if (!indexEntriesEqual(currentEntries, expectedEntries)) {
-			return false;
-		}
-		if (indexEntriesEqual(currentEntries, restoreEntries)) {
-			return true;
-		}
-
-		const objectIdLength = expectedEntries[0]?.objectId.length ?? restoreEntries[0]?.objectId.length ?? 40;
-		const zeroObjectId = "0".repeat(objectIdLength);
-		const records = [`0 ${zeroObjectId}\t${context.relativePath}\0`];
-		for (const entry of restoreEntries) {
-			records.push(`${entry.mode} ${entry.objectId} ${entry.stage}\t${context.relativePath}\0`);
-		}
-		await this.execGit(["update-index", "-z", "--index-info"], {
+		const { stdout } = await this.execGit(["rev-parse", "--path-format=absolute", "--git-path", "index"], {
 			cwd: context.repoRoot,
-			input: records.join(""),
+			readOnly: true,
 		});
-		return true;
+		const indexPath = stdout.replace(/\n$/, "");
+		if (!isAbsolute(indexPath) || indexPath.includes("\n")) return false;
+		const lockPath = `${indexPath}.lock`;
+		await using lock = await open(lockPath, "wx");
+		const identity = await lock.stat({ bigint: true });
+		const ownsLock = () => {
+			const current = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+			return current?.dev === identity.dev && current.ino === identity.ino;
+		};
+		try {
+			const currentEntries = await this.getIndexEntries(filePath);
+			if (!ownsLock() || !indexEntriesEqual(currentEntries, expectedEntries)) return false;
+			if (indexEntriesEqual(currentEntries, restoreEntries)) return true;
+
+			await using directory = await mkdtempDisposable(join(dirname(indexPath), "backlog-index-"));
+			const pendingIndex = join(directory.path, "index");
+			if (lstatSync(indexPath, { throwIfNoEntry: false })) await copyFile(indexPath, pendingIndex);
+			const objectIdLength = expectedEntries[0]?.objectId.length ?? restoreEntries[0]?.objectId.length ?? 40;
+			const zeroObjectId = "0".repeat(objectIdLength);
+			const records = [`0 ${zeroObjectId}\t${context.relativePath}\0`];
+			for (const entry of restoreEntries) {
+				records.push(`${entry.mode} ${entry.objectId} ${entry.stage}\t${context.relativePath}\0`);
+			}
+			await this.execGit(["update-index", "-z", "--index-info"], {
+				cwd: context.repoRoot,
+				env: { GIT_INDEX_FILE: pendingIndex },
+				input: records.join(""),
+			});
+			if (!ownsLock()) return false;
+			renameSync(pendingIndex, indexPath);
+			return true;
+		} finally {
+			if (ownsLock()) unlinkSync(lockPath);
+		}
 	}
 
 	async retryGitOperation<T>(operation: () => Promise<T>, operationName: string, maxRetries = 3): Promise<T> {
