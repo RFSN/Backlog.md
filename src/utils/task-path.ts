@@ -3,7 +3,13 @@ import { basename, join } from "node:path";
 import { type Core, createRuntimeCore } from "../core/backlog.ts";
 import type { Task } from "../types/index.ts";
 import { AmbiguousIdError } from "./entity-id.ts";
-import { buildGlobPattern, escapeRegex, extractAnyPrefix, extractIdFromFilename } from "./prefix-config.ts";
+import {
+	buildGlobPattern,
+	escapeRegex,
+	extractAnyPrefix,
+	extractIdFromFilename,
+	parseMilestoneTaskId,
+} from "./prefix-config.ts";
 import { canonicalTaskId, normalizeTaskId, taskIdsEqual } from "./task-id.ts";
 
 export { canonicalTaskId, normalizeTaskId, taskIdsEqual } from "./task-id.ts";
@@ -77,6 +83,11 @@ export function isAmbiguousTaskIdError(error: unknown): error is AmbiguousTaskId
  * extractTaskIdFromFilename("JIRA-456 - Title.md") // => "JIRA-456"
  */
 export function extractTaskIdFromFilename(filename: string): string | null {
+	const separator = filename.indexOf(" -");
+	if (separator > 0) {
+		const scoped = parseMilestoneTaskId(filename.slice(0, separator));
+		if (scoped) return scoped.id;
+	}
 	const match = filename.match(TASK_FILENAME_ID_PATTERN);
 	const prefix = match?.[1];
 	const body = match?.[2];
@@ -123,10 +134,24 @@ export async function scanTaskFiles(directory: string, pattern: string): Promise
 	return unique;
 }
 
+export async function scanConfiguredTaskFiles(directory: string, prefix: string): Promise<string[]> {
+	const legacy = `${prefix.toLowerCase()}-`;
+	const files = await scanTaskFiles(directory, "*.md");
+	return files.filter((file) => {
+		const name = basename(file);
+		if (name.toLowerCase().startsWith(legacy)) return true;
+		const id = extractTaskIdFromFilename(name);
+		return id !== null && parseMilestoneTaskId(id) !== null;
+	});
+}
+
 async function findMatchingTaskPaths(directory: string, taskId: string): Promise<string[]> {
 	const detectedPrefix = extractAnyPrefix(taskId);
 	try {
-		const files = await scanTaskFiles(directory, detectedPrefix ? buildGlobPattern(detectedPrefix) : "*.md");
+		const files = await scanTaskFiles(
+			directory,
+			detectedPrefix && !parseMilestoneTaskId(taskId) ? buildGlobPattern(detectedPrefix) : "*.md",
+		);
 		return files
 			.filter((file) => {
 				const fileTaskId = extractTaskIdFromFilename(basename(file));

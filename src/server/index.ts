@@ -38,8 +38,6 @@ import { isValidTaskId } from "../utils/task-id.ts";
 import { isAmbiguousTaskIdError, LOCAL_TASK_LOOKUP_HINT, taskNotFoundMessage } from "../utils/task-path.ts";
 import { getVersion } from "../utils/version.ts";
 
-// Regex pattern to match any prefix (letters followed by dash)
-const PREFIX_PATTERN = /^[a-zA-Z]+-/i;
 const DEFAULT_PREFIX = "task-";
 const DOCUMENT_TYPES = new Set<Document["type"]>(DOCUMENT_TYPE_VALUES);
 
@@ -172,7 +170,7 @@ function isDocumentValidationError(error: Error): boolean {
  * Otherwise, add the default "task-" prefix.
  */
 function ensurePrefix(id: string): string {
-	if (PREFIX_PATTERN.test(id)) {
+	if (extractAnyPrefix(id)) {
 		return id;
 	}
 	return `${DEFAULT_PREFIX}${id}`;
@@ -803,12 +801,14 @@ export class BacklogServer {
 
 		// Use Core.queryTasks which handles all filtering and cross-branch logic
 		const tasks = await this.core.queryTasks({
+			query: url.searchParams.get("search") || undefined,
 			filters: {
 				status,
 				excludeStatus,
 				assignee,
 				priority,
 				parentTaskId,
+				milestone: url.searchParams.get("milestone") || undefined,
 				labels: labels.length > 0 ? labels : undefined,
 			},
 			includeCrossBranch: crossBranch,

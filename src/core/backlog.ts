@@ -56,7 +56,6 @@ import { findBacklogRoot } from "../utils/find-backlog-root.ts";
 import { generateNextDecisionId, generateNextDocId } from "../utils/id-generators.ts";
 import { createMilestoneFilterValueResolver } from "../utils/milestone-filter.ts";
 import {
-	buildGlobPattern,
 	extractIdFromFilename,
 	generateNextId as generateNextPrefixedId,
 	generateNextSubtaskId,
@@ -83,6 +82,7 @@ import {
 	stringArraysEqual,
 	validateDependencies,
 } from "../utils/task-builders.ts";
+import { assertTaskMilestone } from "../utils/task-id.ts";
 import {
 	documentationEntryNamesFile,
 	formatDocumentationReferencesMessage,
@@ -92,12 +92,13 @@ import {
 	AmbiguousTaskIdError,
 	canonicalTaskId,
 	extractDraftIdFromFilename,
+	extractTaskIdFromFilename,
 	findDuplicateDraftFilenameGroups,
 	getTaskPath,
 	LOCAL_TASK_LOOKUP_HINT,
 	normalizeTaskId,
 	normalizeTaskIdentity,
-	scanTaskFiles,
+	scanConfiguredTaskFiles,
 	taskIdsEqual,
 } from "../utils/task-path.ts";
 import { applyTaskFilters, createTaskSearchIndex } from "../utils/task-search.ts";
@@ -1987,7 +1988,6 @@ export class Core {
 		taskPrefix: string,
 		worktreeRoot: string,
 	): Promise<BranchTaskStateEntry[]> {
-		const globPattern = buildGlobPattern(taskPrefix.toLowerCase());
 		const directories: Array<{ path: string; type: "task" | "archived" }> = [
 			{ path: join(projectRoot, backlogDir, DEFAULT_DIRECTORIES.TASKS), type: "task" },
 			...ARCHIVED_TASK_DIRECTORIES.map((directory) => ({
@@ -2000,13 +2000,13 @@ export class Core {
 		for (const { path, type } of directories) {
 			let files: string[];
 			try {
-				files = await scanTaskFiles(path, globPattern);
+				files = await scanConfiguredTaskFiles(path, taskPrefix);
 			} catch {
 				continue;
 			}
 
 			for (const file of files) {
-				const id = extractIdFromFilename(basename(file), taskPrefix);
+				const id = extractTaskIdFromFilename(basename(file)) ?? extractIdFromFilename(basename(file), taskPrefix);
 				if (!id) continue;
 
 				const filePath = join(path, file);
@@ -2408,6 +2408,7 @@ export class Core {
 		input: TaskUpdateInput,
 		statusResolver: (status: string) => Promise<string>,
 	): Promise<{ task: Task; mutated: boolean }> {
+		if (input.milestone !== undefined) assertTaskMilestone(task.id, input.milestone);
 		assertSectionInputsSafe(input);
 		if (
 			input.acceptanceCriteria !== undefined ||
@@ -3345,6 +3346,7 @@ export class Core {
 	}
 
 	private async writeTasksBulk(tasks: Task[]): Promise<{ filePaths: string[]; movedFromPaths: string[] }> {
+		for (const task of tasks) assertTaskMilestone(task.id, task.milestone);
 		const filePaths: string[] = [];
 		const movedFromPaths: string[] = [];
 		const updateAll = async () => {

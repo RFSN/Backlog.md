@@ -1,7 +1,6 @@
 import { copyFile, lstat, mkdir, open, readlink, realpath, symlink, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { buildGlobPattern } from "../utils/prefix-config.ts";
-import { scanTaskFiles } from "../utils/task-path.ts";
+import { scanConfiguredTaskFiles } from "../utils/task-path.ts";
 import type { Core } from "./backlog.ts";
 import { findLocalDuplicateTaskIds, installFileNoReplace } from "./duplicate-task-repair.ts";
 
@@ -60,7 +59,7 @@ async function resolveDestinationDirectory(directory: string): Promise<string> {
 export async function previewArchivedTaskMove(core: Core): Promise<ArchivedTaskMovePlan> {
 	const archiveDirectory = core.filesystem.archiveTasksDir;
 	const config = await core.filesystem.loadConfig();
-	const pattern = buildGlobPattern((config?.prefixes?.task ?? "task").toLowerCase());
+	const prefix = config?.prefixes?.task ?? "task";
 	const plan: ArchivedTaskMovePlan = {
 		archiveDirectory: projectPath(core, archiveDirectory),
 		moves: [],
@@ -72,7 +71,7 @@ export async function previewArchivedTaskMove(core: Core): Promise<ArchivedTaskM
 	for (const { directory, realDirectory } of await core.filesystem.getArchivedTaskLocations()) {
 		if (directory === archiveDirectory) continue;
 		const movesBefore = plan.moves.length;
-		const files = await scanTaskFiles(directory, pattern);
+		const files = await scanConfiguredTaskFiles(directory, prefix);
 		for (const file of files.sort((left, right) => left.localeCompare(right))) {
 			const sourcePath = projectPath(core, join(directory, file));
 			const targetPath = join(archiveDirectory, file);

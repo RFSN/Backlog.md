@@ -58,6 +58,7 @@ import {
 } from "../utils/prefix-config.ts";
 import { matchesProjectFilter } from "../utils/project-config.ts";
 import { normalizeStatusSet, statusMatchesSet } from "../utils/status-filter.ts";
+import { assertTaskMilestone } from "../utils/task-id.ts";
 import { withoutVacatedTaskLinks } from "../utils/task-links.ts";
 import {
 	AmbiguousTaskIdError,
@@ -67,7 +68,7 @@ import {
 	getTaskPath,
 	isAmbiguousTaskIdError,
 	normalizeTaskIdentity,
-	scanTaskFiles,
+	scanConfiguredTaskFiles,
 	taskIdsEqual,
 } from "../utils/task-path.ts";
 import { sortByTaskId } from "../utils/task-sorting.ts";
@@ -968,6 +969,7 @@ export class FileSystem {
 	}
 
 	async saveTask(task: Task): Promise<string> {
+		assertTaskMilestone(task.id, task.milestone);
 		const { id: taskId, filePath: filepath, loadedFromPath } = await this.resolveTaskWriteTarget(task);
 		const prefix = extractAnyPrefix(taskId) ?? "task";
 		let existingTask: Task | null = null;
@@ -1173,11 +1175,10 @@ export class FileSystem {
 		// Get configured task prefix
 		const config = await this.loadConfig();
 		const taskPrefix = (config?.prefixes?.task ?? "task").toLowerCase();
-		const globPattern = buildGlobPattern(taskPrefix);
 
 		let taskFiles: string[];
 		try {
-			taskFiles = await scanTaskFiles(tasksDir, globPattern);
+			taskFiles = await scanConfiguredTaskFiles(tasksDir, taskPrefix);
 		} catch (_error) {
 			return [];
 		}
@@ -1237,13 +1238,12 @@ export class FileSystem {
 		// Get configured task prefix
 		const config = await this.loadConfig();
 		const taskPrefix = (config?.prefixes?.task ?? "task").toLowerCase();
-		const globPattern = buildGlobPattern(taskPrefix);
 
 		const tasks: Task[] = [];
 		for (const directory of archivedTaskDirs) {
 			let taskFiles: string[];
 			try {
-				taskFiles = await scanTaskFiles(directory, globPattern);
+				taskFiles = await scanConfiguredTaskFiles(directory, taskPrefix);
 			} catch (_error) {
 				continue;
 			}

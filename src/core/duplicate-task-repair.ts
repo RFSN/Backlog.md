@@ -344,7 +344,7 @@ async function findReferenceReviews(core: Core, groupIds: string[]): Promise<Dup
 
 	const reviews: DuplicateReferenceReview[] = [];
 	const failures: string[] = [];
-	const numericTokenPattern = /\b[A-Za-z]+-\d+(?:\.\d+)*\b/g;
+	const numericTokenPattern = /\b(?:[Mm]\d+|[A-Za-z]+)-\d+(?:\.\d+)*\b/g;
 	for (const file of files.sort((left, right) => left.localeCompare(right))) {
 		const projectPath = normalizeRelativePath(core.filesystem.rootDir, join(core.filesystem.backlogDir, file));
 		let content: string;
