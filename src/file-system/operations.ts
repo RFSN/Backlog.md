@@ -1299,7 +1299,7 @@ export class FileSystem {
 				: [DEFAULT_DIRECTORIES.MILESTONES, DEFAULT_DIRECTORIES.ARCHIVE_MILESTONES];
 		const git = new GitOperations(this.projectRoot, await this.loadConfig());
 		const repository = await git.allocationRepository();
-		const roots = new Set([this.backlogDir]);
+		const roots = new Set<string>();
 		const ids = new Set<string>();
 		const reserve = (path: string, content: string) => {
 			const name = basename(path);
@@ -1319,8 +1319,11 @@ export class FileSystem {
 		if (repository) {
 			const paths = directories.map((dir) => join(this.backlogDirName, dir).split(sep).join("/"));
 			const { roots: trees, blobs } = await git.allocationSources(paths);
-			for (const tree of trees) roots.add(join(tree, relative(repository.root, this.backlogDir)));
+			const backlogPath = join(repository.projectPrefix, this.backlogDirName);
+			for (const tree of [repository.root, ...trees]) roots.add(join(tree, backlogPath));
 			for await (const { path, content } of git.allocationContents(blobs)) reserve(path, content);
+		} else {
+			roots.add(this.backlogDir);
 		}
 		for (const root of roots)
 			for (const directory of directories) {

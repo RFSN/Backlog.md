@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import { copyFile, mkdir, rename } from "node:fs/promises";
+import { copyFile, mkdir, realpath, rename, symlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { $ } from "bun";
 import { runTaskCreateWizard } from "../commands/task-wizard.ts";
 import { Core } from "../core/backlog.ts";
 import { applyDuplicateTaskIdRepair, installFileNoReplace } from "../core/duplicate-task-repair.ts";
+import { CREATE_LOCK_ERROR_MESSAGE, FileSystem } from "../file-system/operations.ts";
 import { McpServer } from "../mcp/server.ts";
 import { registerTaskTools } from "../mcp/tools/tasks/index.ts";
 import { BacklogServer } from "../server/index.ts";
@@ -68,6 +69,30 @@ it("未提交的兄弟树归档文件与里程碑按文件名、正文同时占�
 	await Bun.write(join(sibling, "backlog/archive/milestones/m-2 - B.md"), "---\nid: m-5\ntitle: B\n---\n");
 	expect((await create()).task.id).toBe("M0-003");
 	expect((await core.fs.createMilestone("新版")).id).toBe("m-6");
+});
+it("嵌套项目的符号链接与物理路径只计入兄弟树同一项目的占号", async () => {
+	const project = join(await realpath(root), "packages/app");
+	const alias = join(root, "alias");
+	const sibling = join(root, "other");
+	await mkdir(project, { recursive: true });
+	await symlink(project, alias, "junction");
+	const physical = new FileSystem(project);
+	await physical.createMilestone("首版");
+	await $`git worktree add -b other ${sibling}`.cwd(root).quiet();
+	await Bun.write(join(sibling, "backlog/tasks/M0-099.md"), "---\nid: M0-099\n---\n");
+	const archive = join(sibling, "packages/app/backlog/archive");
+	await Bun.write(join(archive, "tasks/m-0/M0-007.md"), "---\nid: M0-007\n---\n");
+	await Bun.write(join(archive, "milestones/m-4.md"), "---\nid: m-4\ntitle: 归档\n---\n");
+	const linked = new FileSystem(alias);
+	await physical.withCreateLock(async () => {
+		await expect(linked.withCreateLock(async () => "unexpected", { timeoutMs: 0 })).rejects.toThrow(
+			CREATE_LOCK_ERROR_MESSAGE,
+		);
+	});
+	for (const filesystem of [physical, linked]) {
+		expect((await filesystem.allocateTaskIdentity({ milestone: "m-0" })).id).toBe("M0-008");
+	}
+	expect((await linked.createMilestone("新版")).id).toBe("m-5");
 });
 it("损坏的重复记录不能被展示列表隐藏", async () => {
 	await Bun.write(join(core.fs.milestonesDir, "m-0 - broken.md"), "---\nid: m-0\ntitle: B\ndue_date: xxx\n---\n");

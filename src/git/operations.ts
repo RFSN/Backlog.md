@@ -547,11 +547,14 @@ export class GitOperations {
 
 	async allocationRepository() {
 		if (this.config?.filesystemOnly) return null;
-		const { stdout, stderr } = await this.execGit(["rev-parse", "--show-toplevel", "--git-common-dir"], {
-			readOnly: true,
-			env: { LC_ALL: "C" },
-			acceptedExitCodes: [0, 128],
-		});
+		const { stdout, stderr } = await this.execGit(
+			["rev-parse", "--show-toplevel", "--git-common-dir", "--show-prefix"],
+			{
+				readOnly: true,
+				env: { LC_ALL: "C" },
+				acceptedExitCodes: [0, 128],
+			},
+		);
 		if (!stdout && stderr.includes("not a git repository")) {
 			try {
 				await lstat(join(this.projectRoot, ".git"));
@@ -561,9 +564,10 @@ export class GitOperations {
 			}
 			throw new Error(stderr);
 		}
-		const [root, common] = stdout.trimEnd().split("\n");
-		if (!root || !common) throw new Error(stderr || "无法确定 Git 仓库及共享锁目录。");
-		return { root, common: resolve(this.projectRoot, common) };
+		const [root, common, projectPrefix, extra] = stdout.replace(/\n$/, "").split("\n");
+		if (!root || !common || projectPrefix === undefined || extra !== undefined)
+			throw new Error(stderr || "无法确定 Git 仓库及共享锁目录。");
+		return { root, common: resolve(root, projectPrefix, common), projectPrefix };
 	}
 
 	async allocationSources(paths: string[]) {
