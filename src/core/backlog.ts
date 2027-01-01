@@ -13,7 +13,7 @@ import {
 } from "../file-system/operations.ts";
 import { type GitBranchTip, type GitIndexEntry, GitOperations } from "../git/operations.ts";
 import { parseFrontmatter } from "../markdown/frontmatter.ts";
-import { parseTask } from "../markdown/parser.ts";
+import { parseMarkdown, parseTask } from "../markdown/parser.ts";
 import { assertSectionInputHasNoMarkerLines, assertValidChecklistMarks } from "../markdown/structured-sections.ts";
 import {
 	type AcceptanceCriterion,
@@ -2154,16 +2154,19 @@ export class Core {
 		});
 	}
 
+	private async assertUnstagedTarget(taskId: string, targetPath: string) {
+		if (!(await this.git.getIndexEntries(targetPath)).length) return;
+		if (await Bun.file(targetPath).exists()) throw pathTakenError(targetPath);
+		throw new Error(`无法创建 ${taskId}，${targetPath} 已有暂存记录。请先核对并处理该路径的暂存内容。`);
+	}
+
 	private async persistCreatedTask(isDraft: boolean, autoCommitEnabled: boolean, prepare: () => Promise<Task>) {
 		await using handles = new AsyncDisposableStack();
 		const { task, write, readiness } = await this.withCreateLock(async () => {
 			const task = await prepare();
 			const readiness = isDraft ? undefined : await checkTaskWrites(this.fs, [task], "create");
 			const targetPath = await this.fs.getTaskWritePath(task, isDraft);
-			if (autoCommitEnabled && (await this.git.getIndexEntries(targetPath)).length) {
-				if (await Bun.file(targetPath).exists()) throw pathTakenError(targetPath);
-				throw new Error(`无法创建 ${task.id}，${targetPath} 已有暂存记录。请先核对并处理该路径的暂存内容。`);
-			}
+			if (autoCommitEnabled) await this.assertUnstagedTarget(task.id, targetPath);
 			if (isDraft) task.status = "Draft";
 			normalizeAssignee(task);
 			const write = await this.fs.saveNewTask(task, isDraft);
@@ -3063,6 +3066,7 @@ export class Core {
 				},
 			);
 
+			const autoCommitEnabled = await this.shouldAutoCommit(autoCommit);
 			const { promotedTask, savedPath, readiness } = await this.withCreateLock(async () => {
 				const identity = await this.allocateTaskIdentity({ ...draft, milestone: input.milestone ?? draft.milestone });
 				const dependencies = dependencyIds(input.dependencies);
@@ -3083,6 +3087,9 @@ export class Core {
 
 				normalizeAssignee(promotedTask);
 				const readiness = await checkTaskWrites(this.fs, [promotedTask], "create");
+				if (autoCommitEnabled) {
+					await this.assertUnstagedTarget(promotedTask.id, await this.fs.getTaskWritePath(promotedTask));
+				}
 				const savedPath = await this.fs.saveTask(promotedTask);
 
 				if (draftPath) {
@@ -3097,7 +3104,7 @@ export class Core {
 				this.contentStore.upsertTask(savedTask);
 			}
 
-			if (await this.shouldAutoCommit(autoCommit)) {
+			if (autoCommitEnabled) {
 				await this.commitWrittenFile(
 					`backlog: Promote draft ${normalizeId(reference.canonicalId, "draft")}`,
 					[reference.filePath],
@@ -3535,6 +3542,10 @@ export class Core {
 			// A task that failed to resolve is not moving, so it keeps its place and stays out of the
 			// target column's ordering.
 			const failedKeys = new Set(failures.map((failure) => canonicalTaskId(failure.taskId)));
+			const branchReferences = new Map<string, Task>();
+			for (const task of store.getTasks({ status: targetStatus })) {
+				if (task.branch) branchReferences.set(canonicalTaskId(task.id), task);
+			}
 			const rows: Array<{ task: Task; moved: boolean }> = [];
 			for (const id of params.orderedTaskIds) {
 				const key = canonicalTaskId(id);
@@ -3546,8 +3557,11 @@ export class Core {
 				}
 				const resolution = store.resolveTaskForMutation(key);
 				if (resolution.status === "ambiguous") throw new AmbiguousTaskIdError(id, resolution.candidates);
-				// Tasks that couldn't be loaded (may have been moved/deleted) drop out of the ordering
-				if (resolution.status === "found") rows.push({ task: resolution.task, moved: false });
+				if (resolution.status === "archived") continue;
+				const neighbor = resolution.status === "found" ? resolution.task : branchReferences.get(key);
+				if (!neighbor) continue;
+				rows.push({ task: neighbor, moved: false });
+				if (!neighbor.branch) originalMap.set(neighbor.id, neighbor);
 			}
 
 			// Seed each run of moved tasks with block ordinals between its unmoved neighbors, exactly
@@ -3589,7 +3603,6 @@ export class Core {
 				updatesMap.set(update.id, update);
 			}
 
-			for (const { task } of rows) originalMap.set(task.id, task);
 			movedTasks = tasksToMove.map((task) => updatesMap.get(task.id) ?? applyMove(task));
 			changedTasks = Array.from(updatesMap.values()).filter((task) => {
 				const original = originalMap.get(task.id);
@@ -3628,7 +3641,9 @@ export class Core {
 				const column = store
 					.getTasks({ status: targetStatus })
 					.filter((task) => stayingIds.has(task.id) || (!movedIds.has(task.id) && inTargetLane(task)));
-				for (const task of column) if (!originalMap.has(task.id)) originalMap.set(task.id, task);
+				for (const task of column) {
+					if (!task.branch && !originalMap.has(task.id)) originalMap.set(task.id, task);
+				}
 				const columnTasks = sortByOrdinal(column.map(sanitizeOrdinal));
 				const tasksInOrder: Task[] = [
 					...columnTasks.map((task) => (stayingIds.has(task.id) ? applyMove(task) : task)),
@@ -4769,8 +4784,11 @@ export class Core {
 						? { changed: false, task: editableTask }
 						: { changed: false, task: editableTask, reason: "editor_failed" };
 				if (!opened) throw Error("编辑器异常退出。");
-				const content = upsertTaskUpdatedDate(edited, new Date().toISOString().slice(0, 16).replace("T", " "));
-				const raw = parseFrontmatter(content).data.dependencies;
+				const updatedDate = new Date().toISOString().slice(0, 16).replace("T", " ");
+				const content = edited.replace(/^---\r?\n[\s\S]*?\r?\n---(?=\r?\n|$)/, (header) =>
+					upsertTaskUpdatedDate(header, updatedDate),
+				);
+				const raw = parseMarkdown(content).frontmatter.dependencies;
 				if (raw !== undefined && !Array.isArray(raw)) throw Error("硬前置任务须为数组。");
 				const task = { ...normalizeTaskIdentity(parseTask(content)), filePath };
 				if (task.id !== editableTask.id) throw Error("任务编号与原文件不一致。");

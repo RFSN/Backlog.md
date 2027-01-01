@@ -38,9 +38,29 @@ function normalizeFlowList(prefix: string, rawValue: string): string | null {
 }
 
 function preprocessFrontmatter(frontmatter: string): string {
-	return frontmatter
-		.split(/\r?\n/) // Handle both Windows (\r\n) and Unix (\n) line endings
+	const lines = frontmatter.split(/\r?\n/);
+	const rootIndent = lines.find((line) => !/^\s*(?:#|$)/.test(line))?.search(/\S/);
+	let userList: { indent?: number } | undefined;
+	return lines
 		.map((line) => {
+			if (/^\s*(?:#|$)/.test(line)) return line;
+			const indent = line.search(/\S/);
+			if (indent === rootIndent && /^ *(?:assignee|reporter) *:(?:[ \t]+#.*|[ \t]*)$/.test(line)) {
+				userList = {};
+				return line;
+			}
+			if (userList) {
+				if (userList.indent !== undefined && indent > userList.indent) return line;
+				if (/^ *-(?:[ \t]|$)/.test(line)) {
+					userList.indent = indent;
+					return line.replace(
+						/^( *-[ \t]+)(@[\p{L}\p{M}\p{N}_.+/@\\-]+)(?=$|[ \t]+(?:#.*)?$)/u,
+						(_, prefix, handle) => prefix + JSON.stringify(handle),
+					);
+				}
+				userList = undefined;
+			}
+
 			// The key spelling matters: an unquoted timestamp left for YAML to resolve comes back as a
 			// Date with its written offset already discarded, so a due date read under a quoted key
 			// would land on a different day than the same value read under a bare one.
