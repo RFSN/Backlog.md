@@ -3522,6 +3522,39 @@ export class Core {
 		let movedTasks: Task[];
 		let changedTasks: Task[];
 		const originalMap = new Map(tasksToMove.map((task) => [task.id, task]));
+		const resolveOrder = (tasks: Task[], requiresRebalance = false) => {
+			const references = tasks.filter((task) => task.branch);
+			const updates = resolveOrdinalConflicts(tasks, {
+				defaultStep,
+				fixedIds: new Set(references.map((task) => task.id)),
+				forceSequential: requiresRebalance && references.length === 0,
+			});
+			const byId = new Map(tasks.map((task) => [task.id, task]));
+			for (const update of updates) byId.set(update.id, update);
+			const ordered = Array.from(byId.values());
+			if (references.length && sortByOrdinal(ordered).some((task, index) => task !== ordered[index])) {
+				const missing = references.find((task) => task.ordinal === undefined);
+				if (missing) {
+					throw new Error(
+						`只读任务 ${missing.id} 缺少序号，无法在其后追加任务。请在分支 ${missing.branch} 设置序号后重试。`,
+					);
+				}
+				throw new Error("只读任务的序号与目标顺序冲突。请调整任务位置后重试。");
+			}
+			return {
+				movedTasks: tasksToMove.map((task) => byId.get(task.id) ?? applyMove(task)),
+				changedTasks: ordered.filter((task) => {
+					if (task.branch) return false;
+					const original = originalMap.get(task.id);
+					if (!original) return true;
+					return (
+						(original.status ?? "") !== (task.status ?? "") ||
+						(original.ordinal ?? null) !== (task.ordinal ?? null) ||
+						(original.milestone ?? "") !== (task.milestone ?? "")
+					);
+				}),
+			};
+		};
 
 		if (params.orderedTaskIds) {
 			// The caller names the target column's final order, so the moved tasks land exactly where
@@ -3593,26 +3626,7 @@ export class Core {
 				index = runEnd;
 			}
 
-			const resolutionUpdates = resolveOrdinalConflicts(tasksInOrder, {
-				defaultStep,
-				startOrdinal: defaultStep,
-				forceSequential: requiresRebalance,
-			});
-			const updatesMap = new Map(tasksInOrder.map((task) => [task.id, task]));
-			for (const update of resolutionUpdates) {
-				updatesMap.set(update.id, update);
-			}
-
-			movedTasks = tasksToMove.map((task) => updatesMap.get(task.id) ?? applyMove(task));
-			changedTasks = Array.from(updatesMap.values()).filter((task) => {
-				const original = originalMap.get(task.id);
-				if (!original) return true;
-				return (
-					(original.status ?? "") !== (task.status ?? "") ||
-					(original.ordinal ?? null) !== (task.ordinal ?? null) ||
-					(original.milestone ?? "") !== (task.milestone ?? "")
-				);
-			});
+			({ movedTasks, changedTasks } = resolveOrder(tasksInOrder, requiresRebalance));
 		} else {
 			// A task already in the target column is not moving, so it keeps its place and ordinal;
 			// only a named lane still applies to it. Everything else appends after the column as
@@ -3649,28 +3663,9 @@ export class Core {
 					...columnTasks.map((task) => (stayingIds.has(task.id) ? applyMove(task) : task)),
 					...arriving.map((task) => ({ ...applyMove(task), ordinal: undefined })),
 				];
-				const resolutionUpdates = resolveOrdinalConflicts(tasksInOrder, { defaultStep, startOrdinal: defaultStep });
-				const updatesMap = new Map(tasksInOrder.map((task) => [task.id, task]));
-				for (const update of resolutionUpdates) {
-					updatesMap.set(update.id, update);
-				}
-
-				movedTasks = tasksToMove.map((task) => updatesMap.get(task.id) ?? applyMove(task));
-				changedTasks = Array.from(updatesMap.values()).filter((task) => {
-					const original = originalMap.get(task.id);
-					if (!original) return true;
-					return (
-						(original.status ?? "") !== (task.status ?? "") ||
-						(original.ordinal ?? null) !== (task.ordinal ?? null) ||
-						(original.milestone ?? "") !== (task.milestone ?? "")
-					);
-				});
+				({ movedTasks, changedTasks } = resolveOrder(tasksInOrder));
 			}
 		}
-
-		// A cross-branch card can constrain the ordering, but writing it here would create a local
-		// copy of a task the board treats as read-only. It keeps its file untouched on its own branch.
-		changedTasks = changedTasks.filter((task) => !task.branch);
 
 		if (changedTasks.length > 0) {
 			await this.updateTasksBulk(

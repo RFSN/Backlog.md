@@ -126,6 +126,8 @@ onStatusChange: 'echo "$TASK_ID:$OLD_STATUS->$NEW_STATUS" > "${callbackOutputPat
 			// Create a task
 			const { task } = await core.createTaskFromInput({
 				title: "Test Callback Task",
+				milestone: (await core.fs.createMilestone("交付")).id,
+				dependencies: [],
 				status: "To Do",
 			});
 
@@ -195,6 +197,8 @@ onStatusChange: 'echo "callback-ran" > "${callbackOutputPath}"'
 			// Create a task
 			const { task } = await core.createTaskFromInput({
 				title: "Test No Callback Task",
+				milestone: (await core.fs.createMilestone("交付")).id,
+				dependencies: [],
 				status: "To Do",
 			});
 
@@ -223,6 +227,8 @@ checkActiveBranches: false
 			// Create a task
 			const { task } = await core.createTaskFromInput({
 				title: "Test No Config Task",
+				milestone: (await core.fs.createMilestone("交付")).id,
+				dependencies: [],
 				status: "To Do",
 			});
 
@@ -249,6 +255,8 @@ onStatusChange: 'exit 1'
 			// Create a task
 			const { task } = await core.createTaskFromInput({
 				title: "Test Failing Callback Task",
+				milestone: (await core.fs.createMilestone("交付")).id,
+				dependencies: [],
 				status: "To Do",
 			});
 
@@ -275,6 +283,8 @@ onStatusChange: 'echo "$TASK_ID:$OLD_STATUS->$NEW_STATUS" >> "${callbackOutputPa
 			// Create a task in "To Do"
 			const { task } = await core.createTaskFromInput({
 				title: "Reorder Callback Test",
+				milestone: (await core.fs.createMilestone("交付")).id,
+				dependencies: [],
 				status: "To Do",
 			});
 
