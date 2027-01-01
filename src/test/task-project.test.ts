@@ -10,6 +10,7 @@ let TEST_DIR: string;
 
 describe("task project field", () => {
 	let core: Core;
+	const creation = { milestone: "m-0", dependencies: [] };
 
 	beforeEach(async () => {
 		TEST_DIR = createUniqueTestDir("test-task-project");
@@ -17,6 +18,7 @@ describe("task project field", () => {
 		await core.filesystem.ensureBacklogStructure();
 		await $`git init -b main`.cwd(TEST_DIR).quiet();
 		await initializeTestProject(core, "Project Test Project");
+		await core.filesystem.createMilestone("Release");
 	});
 
 	afterEach(async () => {
@@ -25,20 +27,20 @@ describe("task project field", () => {
 
 	describe("fail-closed when unconfigured", () => {
 		it("should reject a project value when no projects are configured", async () => {
-			await expect(core.createTaskFromInput({ title: "Web task", project: "web" }, false)).rejects.toThrow(
+			await expect(core.createTaskFromInput({ ...creation, title: "Web task", project: "web" }, false)).rejects.toThrow(
 				"No projects are configured. Add a 'projects:' list to",
 			);
 		});
 
 		it("should reject a project value on edit when no projects are configured", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Task" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Task" }, false);
 			await expect(core.updateTaskFromInput(task.id, { project: "web" }, false)).rejects.toThrow(
 				"No projects are configured. Add a 'projects:' list to",
 			);
 		});
 
 		it("should allow creating tasks without a project when unconfigured", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Untagged task" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Untagged task" }, false);
 			const loaded = await core.filesystem.loadTask(task.id);
 			expect(loaded?.project).toBeUndefined();
 		});
@@ -53,7 +55,7 @@ describe("task project field", () => {
 		});
 
 		it("should persist project on create and read it back", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Web task", project: "web" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Web task", project: "web" }, false);
 			expect(task.project).toBe("web");
 
 			const loaded = await core.filesystem.loadTask(task.id);
@@ -61,7 +63,7 @@ describe("task project field", () => {
 		});
 
 		it("should update and clear project through edit input", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Web task", project: "web" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Web task", project: "web" }, false);
 
 			await core.updateTaskFromInput(task.id, { project: "api" }, false);
 			let loaded = await core.filesystem.loadTask(task.id);
@@ -74,7 +76,7 @@ describe("task project field", () => {
 		});
 
 		it("should normalize project casing against the allowed set", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Web task", project: "WEB" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Web task", project: "WEB" }, false);
 			expect(task.project).toBe("web");
 		});
 
@@ -105,13 +107,13 @@ describe("task project field", () => {
 		});
 
 		it("should reject unknown project on create with allowed values in the error", async () => {
-			await expect(core.createTaskFromInput({ title: "Bad project", project: "mobile" }, false)).rejects.toThrow(
-				"Invalid project: mobile. Valid projects are: web, api",
-			);
+			await expect(
+				core.createTaskFromInput({ ...creation, title: "Bad project", project: "mobile" }, false),
+			).rejects.toThrow("Invalid project: mobile. Valid projects are: web, api");
 		});
 
 		it("should reject unknown project on edit", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Task" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Task" }, false);
 			await expect(core.updateTaskFromInput(task.id, { project: "mobile" }, false)).rejects.toThrow(
 				"Invalid project: mobile",
 			);
@@ -125,12 +127,12 @@ describe("task project field", () => {
 			config.projects = ["Web", "API"];
 			await core.filesystem.saveConfig(config);
 
-			const { task } = await core.createTaskFromInput({ title: "Custom project", project: "api" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Custom project", project: "api" }, false);
 			expect(task.project).toBe("API");
 
-			await expect(core.createTaskFromInput({ title: "Bad project", project: "mobile" }, false)).rejects.toThrow(
-				"Invalid project: mobile. Valid projects are: Web, API",
-			);
+			await expect(
+				core.createTaskFromInput({ ...creation, title: "Bad project", project: "mobile" }, false),
+			).rejects.toThrow("Invalid project: mobile. Valid projects are: Web, API");
 		});
 
 		it("should round-trip the projects config key", async () => {
@@ -169,7 +171,7 @@ describe("task project field", () => {
 			config.projects = ["web"];
 			await core.filesystem.saveConfig(config);
 
-			const { task } = await core.createTaskFromInput({ title: "Untagged task" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Untagged task" }, false);
 			await core.updateTaskFromInput(task.id, { title: "Still untagged" }, false);
 
 			const loaded = await core.filesystem.loadTask(task.id);

@@ -335,23 +335,22 @@ Invalid content`,
 			expect(drafts.map((d) => d.id).sort()).toEqual(["DRAFT-1", "DRAFT-2"]);
 		});
 
-		it("should promote a draft to tasks with new task- ID", async () => {
-			await filesystem.saveDraft(sampleDraft);
+		it("草稿晋升后使用里程碑任务编号", async () => {
+			const milestone = await filesystem.createMilestone("Release");
+			await filesystem.saveDraft({ ...sampleDraft, milestone: milestone.id });
 
-			const promoted = await filesystem.promoteDraft("draft-1");
+			const promoted = await filesystem.promoteDraft("draft-1", []);
 			expect(promoted).toBe(true);
 
-			// Draft should be removed from drafts directory
 			const draftsFiles = await readdir(join(TEST_DIR, "backlog", "drafts"));
 			expect(draftsFiles.some((f) => f.startsWith("draft-1"))).toBe(false);
 
-			// Task should exist with new task- ID
-			const tasksFiles = await readdir(join(TEST_DIR, "backlog", "tasks"));
-			expect(tasksFiles.some((f) => f.startsWith("task-1"))).toBe(true);
+			const tasksFiles = await readdir(join(filesystem.tasksDir, "m-0 - release"));
+			expect(tasksFiles).toContain("M0-001.md");
 
-			// Verify the promoted task can be loaded and has correct ID
-			const promotedTask = await filesystem.loadTask("task-1");
-			expect(promotedTask?.id).toBe("TASK-1");
+			const promotedTask = await filesystem.loadTask("M0-001");
+			expect(promotedTask?.id).toBe("M0-001");
+			expect(promotedTask?.milestone).toBe("m-0");
 			expect(promotedTask?.title).toBe(sampleDraft.title);
 			expect(promotedTask?.status).toBe("To Do");
 		});
@@ -366,18 +365,22 @@ Invalid content`,
 				dateFormat: "yyyy-MM-dd",
 			};
 			await filesystem.saveConfig(customConfig);
-			await filesystem.saveDraft(sampleDraft);
+			const milestone = await filesystem.createMilestone("Release");
+			await filesystem.saveDraft({ ...sampleDraft, milestone: milestone.id });
 
-			const promoted = await filesystem.promoteDraft("draft-1");
+			const promoted = await filesystem.promoteDraft("draft-1", []);
 			expect(promoted).toBe(true);
 
-			const promotedTask = await filesystem.loadTask("task-1");
-			expect(promotedTask?.id).toBe("TASK-1");
+			const promotedTask = await filesystem.loadTask("M0-001");
+			expect(promotedTask?.id).toBe("M0-001");
+			expect(promotedTask?.milestone).toBe("m-0");
 			expect(promotedTask?.status).toBe("Ready");
 		});
 
 		it("should preserve a non-draft status when promoting a demoted task", async () => {
+			const milestone = await filesystem.createMilestone("Release");
 			await filesystem.saveTask({
+				milestone: milestone.id,
 				...sampleDraft,
 				id: "task-1",
 				title: "Demoted Task",
@@ -390,16 +393,16 @@ Invalid content`,
 			const draft = await filesystem.loadDraft("draft-1");
 			expect(draft?.status).toBe("In Progress");
 
-			const promoted = await filesystem.promoteDraft("draft-1");
+			const promoted = await filesystem.promoteDraft("draft-1", []);
 			expect(promoted).toBe(true);
 
-			const promotedTask = await filesystem.loadTask("task-1");
-			expect(promotedTask?.id).toBe("TASK-1");
+			const promotedTask = await filesystem.loadTask("M0-001");
+			expect(promotedTask?.id).toBe("M0-001");
+			expect(promotedTask?.milestone).toBe("m-0");
 			expect(promotedTask?.status).toBe("In Progress");
 		});
 
-		it("should promote draft with custom task prefix", async () => {
-			// Configure custom task prefix
+		it("自定义任务前缀不改变草稿晋升的里程碑编号", async () => {
 			const customConfig: BacklogConfig = {
 				projectName: "Custom Prefix Project",
 				statuses: ["To Do", "In Progress", "Done"],
@@ -411,27 +414,27 @@ Invalid content`,
 				},
 			};
 			await filesystem.saveConfig(customConfig);
-			await filesystem.saveDraft(sampleDraft);
+			expect((await filesystem.loadConfig())?.prefixes?.task).toBe("JIRA");
+			const milestone = await filesystem.createMilestone("Release");
+			await filesystem.saveDraft({ ...sampleDraft, milestone: milestone.id });
 
-			const promoted = await filesystem.promoteDraft("draft-1");
+			const promoted = await filesystem.promoteDraft("draft-1", []);
 			expect(promoted).toBe(true);
 
-			// Draft should be removed
 			const draftsFiles = await readdir(join(TEST_DIR, "backlog", "drafts"));
 			expect(draftsFiles.some((f) => f.startsWith("draft-1"))).toBe(false);
 
-			// Task should exist with custom JIRA- prefix
-			const tasksFiles = await readdir(join(TEST_DIR, "backlog", "tasks"));
-			expect(tasksFiles.some((f) => f.startsWith("jira-1"))).toBe(true);
+			const tasksFiles = await readdir(join(filesystem.tasksDir, "m-0 - release"));
+			expect(tasksFiles).toContain("M0-001.md");
 
-			// Verify the promoted task can be loaded with the custom prefix
-			const promotedTask = await filesystem.loadTask("jira-1");
-			expect(promotedTask?.id).toBe("JIRA-1");
+			const promotedTask = await filesystem.loadTask("M0-001");
+			expect(promotedTask?.id).toBe("M0-001");
+			expect(promotedTask?.milestone).toBe("m-0");
 			expect(promotedTask?.title).toBe(sampleDraft.title);
 		});
 
 		it("should not reuse an archived task ID when promoting a draft", async () => {
-			// The only task was archived before the draft was written, so the board is empty.
+			const milestone = await filesystem.createMilestone("Release");
 			const archivedTask: Task = {
 				id: "TASK-1",
 				title: "Archived Task",
@@ -443,17 +446,19 @@ Invalid content`,
 			};
 			await Bun.write(join(filesystem.archiveTasksDir, "task-1 - Archived Task.md"), serializeTask(archivedTask));
 
+			await Bun.write(
+				join(filesystem.archiveTasksDir, "M0-001.md"),
+				serializeTask({ ...archivedTask, id: "M0-001", milestone: milestone.id }),
+			);
 			expect(await filesystem.listTasks()).toEqual([]);
-			expect((await filesystem.listArchivedTasks()).map((task) => task.id)).toEqual(["TASK-1"]);
+			expect((await filesystem.listArchivedTasks()).map((task) => task.id).sort()).toEqual(["M0-001", "TASK-1"]);
 
-			// Create and promote a draft
-			await filesystem.saveDraft(sampleDraft);
-			const promoted = await filesystem.promoteDraft("draft-1");
+			await filesystem.saveDraft({ ...sampleDraft, milestone: milestone.id });
+			const promoted = await filesystem.promoteDraft("draft-1", []);
 			expect(promoted).toBe(true);
 
-			// The archived task still owns TASK-1, so the promoted draft takes the next ID.
-			const promotedTask = await filesystem.loadTask("task-2");
-			expect(promotedTask?.id).toBe("TASK-2");
+			const promotedTask = await filesystem.loadTask("M0-002");
+			expect(promotedTask?.id).toBe("M0-002");
 			expect(promotedTask?.title).toBe(sampleDraft.title);
 		});
 

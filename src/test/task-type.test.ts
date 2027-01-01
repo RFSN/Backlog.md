@@ -11,6 +11,7 @@ let TEST_DIR: string;
 
 describe("task type field", () => {
 	let core: Core;
+	const creation = { milestone: "m-0", dependencies: [] };
 
 	beforeEach(async () => {
 		TEST_DIR = createUniqueTestDir("test-task-type");
@@ -18,6 +19,7 @@ describe("task type field", () => {
 		await core.filesystem.ensureBacklogStructure();
 		await $`git init -b main`.cwd(TEST_DIR).quiet();
 		await initializeTestProject(core, "Type Test Project");
+		await core.filesystem.createMilestone("Release");
 	});
 
 	afterEach(async () => {
@@ -26,7 +28,7 @@ describe("task type field", () => {
 
 	describe("persistence round-trip", () => {
 		it("should persist type on create and read it back", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Typed task", type: "feature" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Typed task", type: "feature" }, false);
 			expect(task.type).toBe("feature");
 
 			const loaded = await core.filesystem.loadTask(task.id);
@@ -34,7 +36,7 @@ describe("task type field", () => {
 		});
 
 		it("should update and clear type through edit input", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Typed task", type: "feature" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Typed task", type: "feature" }, false);
 
 			await core.updateTaskFromInput(task.id, { type: "bug" }, false);
 			let loaded = await core.filesystem.loadTask(task.id);
@@ -47,7 +49,7 @@ describe("task type field", () => {
 		});
 
 		it("should normalize type casing against the allowed set", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Typed task", type: "BUG" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Typed task", type: "BUG" }, false);
 			expect(task.type).toBe("bug");
 		});
 
@@ -71,13 +73,13 @@ describe("task type field", () => {
 
 	describe("validation", () => {
 		it("should reject unknown type on create with allowed values in the error", async () => {
-			await expect(core.createTaskFromInput({ title: "Bad type", type: "banana" }, false)).rejects.toThrow(
+			await expect(core.createTaskFromInput({ ...creation, title: "Bad type", type: "banana" }, false)).rejects.toThrow(
 				`Invalid type: banana. Valid types are: ${DEFAULT_TASK_TYPES.join(", ")}`,
 			);
 		});
 
 		it("should reject unknown type on edit", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Typed task" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Typed task" }, false);
 			await expect(core.updateTaskFromInput(task.id, { type: "banana" }, false)).rejects.toThrow(
 				"Invalid type: banana",
 			);
@@ -91,12 +93,12 @@ describe("task type field", () => {
 			config.types = ["Bug", "Epic"];
 			await core.filesystem.saveConfig(config);
 
-			const { task } = await core.createTaskFromInput({ title: "Custom type", type: "epic" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Custom type", type: "epic" }, false);
 			expect(task.type).toBe("Epic");
 
-			await expect(core.createTaskFromInput({ title: "Default type", type: "feature" }, false)).rejects.toThrow(
-				"Invalid type: feature. Valid types are: Bug, Epic",
-			);
+			await expect(
+				core.createTaskFromInput({ ...creation, title: "Default type", type: "feature" }, false),
+			).rejects.toThrow("Invalid type: feature. Valid types are: Bug, Epic");
 		});
 
 		it("should round-trip the types config key", async () => {
@@ -117,7 +119,7 @@ describe("task type field", () => {
 
 	describe("back-compat for untyped tasks", () => {
 		it("should keep tasks without type untyped", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Untyped task" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Untyped task" }, false);
 			const loaded = await core.filesystem.loadTask(task.id);
 			expect(loaded?.type).toBeUndefined();
 		});
@@ -136,7 +138,7 @@ describe("task type field", () => {
 		});
 
 		it("should not write a type key for untyped tasks", async () => {
-			const { task } = await core.createTaskFromInput({ title: "Untyped task" }, false);
+			const { task } = await core.createTaskFromInput({ ...creation, title: "Untyped task" }, false);
 			await core.updateTaskFromInput(task.id, { title: "Still untyped" }, false);
 
 			const loaded = await core.filesystem.loadTask(task.id);
