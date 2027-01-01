@@ -11,7 +11,6 @@ import {
 	createMilestoneFilterValueResolver,
 	type MilestoneFilterValueResolver,
 } from "../../../utils/milestone-filter.ts";
-import { resolveMilestoneInputForStorage } from "../../../utils/milestone-storage.ts";
 import { buildTaskUpdateInput } from "../../../utils/task-edit-builder.ts";
 import { taskNotFoundMessage } from "../../../utils/task-path.ts";
 import { applyTaskFilters, createTaskSearchIndex } from "../../../utils/task-search.ts";
@@ -71,14 +70,6 @@ export type TaskSearchArgs = {
 export class TaskHandlers {
 	constructor(private readonly core: McpServer) {}
 
-	private async resolveMilestoneInput(milestone: string): Promise<string> {
-		const [activeMilestones, archivedMilestones] = await Promise.all([
-			this.core.filesystem.listMilestones(),
-			this.core.filesystem.listArchivedMilestones(),
-		]);
-		return resolveMilestoneInputForStorage(milestone, activeMilestones, archivedMilestones);
-	}
-
 	private async createMilestoneFilterValueResolver(): Promise<MilestoneFilterValueResolver> {
 		const [activeMilestones, archivedMilestones] = await Promise.all([
 			this.core.filesystem.listMilestones(),
@@ -124,8 +115,7 @@ export class TaskHandlers {
 					.filter((text) => text.length > 0)
 					.map((text) => ({ text, checked: false })) ?? undefined;
 
-			const milestone =
-				typeof args.milestone === "string" ? await this.resolveMilestoneInput(args.milestone) : undefined;
+			const milestone = args.milestone;
 
 			const { task: createdTask } = await this.core.createTaskFromInput({
 				title: args.title,
@@ -497,9 +487,6 @@ export class TaskHandlers {
 			}
 
 			const updateInput = buildTaskUpdateInput(args);
-			if (typeof updateInput.milestone === "string") {
-				updateInput.milestone = await this.resolveMilestoneInput(updateInput.milestone);
-			}
 			const { task: updatedTask, cleanedTaskIds } = await this.core.editTaskOrDraft(args.id, updateInput);
 			const cleanupMessage = formatDependencyCleanupMessage(args.id, cleanedTaskIds);
 			return await formatTaskCallResult(

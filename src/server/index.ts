@@ -7,6 +7,7 @@ import type { ContentStore } from "../core/content-store.ts";
 import { initializeProject } from "../core/init.ts";
 import type { SearchService } from "../core/search-service.ts";
 import { getTaskStatistics } from "../core/statistics.ts";
+import { DependencyError } from "../core/task-dependencies.ts";
 import { loadTaskDetail } from "../core/task-detail.ts";
 import { isCreateLockError, isTaskLockError } from "../file-system/operations.ts";
 import { BacklogToolError } from "../mcp/errors/mcp-errors.ts";
@@ -24,7 +25,7 @@ import { launchBrowser } from "../utils/browser-launch.ts";
 import type { BrowserLoadingState } from "../utils/browser-loading-state.ts";
 import { normalizeDueDate } from "../utils/due-date.ts";
 import { isAmbiguousIdError } from "../utils/entity-id.ts";
-import { resolveMilestoneInputForStorage } from "../utils/milestone-storage.ts";
+import { TaskMilestoneError } from "../utils/milestone-storage.ts";
 import { DRAFT_PREFIX, extractAnyPrefix, getTaskPrefixError } from "../utils/prefix-config.ts";
 import { formatValidPriorityValues, resolvePriorityValue } from "../utils/priority-config.ts";
 import {
@@ -38,8 +39,6 @@ import { isValidTaskId } from "../utils/task-id.ts";
 import { isAmbiguousTaskIdError, LOCAL_TASK_LOOKUP_HINT, taskNotFoundMessage } from "../utils/task-path.ts";
 import { getVersion } from "../utils/version.ts";
 
-// Regex pattern to match any prefix (letters followed by dash)
-const PREFIX_PATTERN = /^[a-zA-Z]+-/i;
 const DEFAULT_PREFIX = "task-";
 const DOCUMENT_TYPES = new Set<Document["type"]>(DOCUMENT_TYPE_VALUES);
 
@@ -172,7 +171,7 @@ function isDocumentValidationError(error: Error): boolean {
  * Otherwise, add the default "task-" prefix.
  */
 function ensurePrefix(id: string): string {
-	if (PREFIX_PATTERN.test(id)) {
+	if (extractAnyPrefix(id)) {
 		return id;
 	}
 	return `${DEFAULT_PREFIX}${id}`;
@@ -264,14 +263,6 @@ export class BacklogServer {
 
 	constructor(projectPath: string) {
 		this.core = new Core(projectPath, { enableWatchers: true });
-	}
-
-	private async resolveMilestoneInput(milestone: string): Promise<string> {
-		const [activeMilestones, archivedMilestones] = await Promise.all([
-			this.core.filesystem.listMilestones(),
-			this.core.filesystem.listArchivedMilestones(),
-		]);
-		return resolveMilestoneInputForStorage(milestone, activeMilestones, archivedMilestones);
 	}
 
 	private async ensureServicesReady(): Promise<void> {
@@ -480,7 +471,8 @@ export class BacklogServer {
 						GET: async () => await this.handleListDrafts(),
 					},
 					"/api/drafts/:id/promote": {
-						POST: async (req: Request & { params: { id: string } }) => await this.handlePromoteDraft(req.params.id),
+						POST: async (req: Request & { params: { id: string } }) =>
+							await this.handlePromoteDraft(req.params.id, req),
 					},
 					"/api/milestones": {
 						GET: async () => await this.handleListMilestones(),
@@ -803,12 +795,14 @@ export class BacklogServer {
 
 		// Use Core.queryTasks which handles all filtering and cross-branch logic
 		const tasks = await this.core.queryTasks({
+			query: url.searchParams.get("search") || undefined,
 			filters: {
 				status,
 				excludeStatus,
 				assignee,
 				priority,
 				parentTaskId,
+				milestone: url.searchParams.get("milestone") || undefined,
 				labels: labels.length > 0 ? labels : undefined,
 			},
 			includeCrossBranch: crossBranch,
@@ -1003,8 +997,7 @@ export class BacklogServer {
 		const disableDefinitionOfDoneDefaults = Boolean(payload.disableDefinitionOfDoneDefaults);
 
 		try {
-			const milestone =
-				typeof payload.milestone === "string" ? await this.resolveMilestoneInput(payload.milestone) : undefined;
+			const milestone = payload.milestone;
 
 			const { task: createdTask } = await this.core.createTaskFromInput({
 				title: payload.title,
@@ -1131,11 +1124,7 @@ export class BacklogServer {
 		}
 
 		if ("milestone" in updates && (typeof updates.milestone === "string" || updates.milestone === null)) {
-			if (typeof updates.milestone === "string") {
-				updateInput.milestone = await this.resolveMilestoneInput(updates.milestone);
-			} else {
-				updateInput.milestone = updates.milestone;
-			}
+			updateInput.milestone = updates.milestone;
 		}
 
 		if ("labels" in updates && Array.isArray(updates.labels)) {
@@ -1146,7 +1135,9 @@ export class BacklogServer {
 			updateInput.assignee = updates.assignee;
 		}
 
-		if ("dependencies" in updates && Array.isArray(updates.dependencies)) {
+		if ("dependencies" in updates) {
+			if (!Array.isArray(updates.dependencies))
+				return Response.json({ error: "硬前置任务须为数组。" }, { status: 400 });
 			updateInput.dependencies = updates.dependencies;
 		}
 
@@ -1546,8 +1537,10 @@ export class BacklogServer {
 				return Response.json({ error: "Port must be between 1 and 65535" }, { status: 400 });
 			}
 
-			// Save configuration
-			await this.core.filesystem.saveConfig(updatedConfig);
+			const stored = await this.core.filesystem.loadConfig();
+			if (updatedConfig.prefixes && updatedConfig.prefixes.task !== stored?.prefixes?.task)
+				return Response.json({ error: "历史任务编号前缀只读。" }, { status: 400 });
+			await this.core.filesystem.saveConfig({ ...updatedConfig, prefixes: stored?.prefixes });
 
 			// Update local project name if changed
 			if (updatedConfig.projectName !== this.projectName) {
@@ -1577,19 +1570,26 @@ export class BacklogServer {
 		}
 	}
 
-	private async handlePromoteDraft(draftId: string): Promise<Response> {
+	private async handlePromoteDraft(draftId: string, req: Request): Promise<Response> {
 		try {
-			const success = await this.core.promoteDraft(draftId);
+			const payload = await req.json().catch(() => null);
+			let newlyReadyTaskIds: string[] | undefined;
+			const success = await this.core.promoteDraft(draftId, undefined, payload?.dependencies, (task) => {
+				newlyReadyTaskIds = task.newlyReadyTaskIds;
+			});
 			if (!success) {
 				return Response.json({ error: "Draft not found" }, { status: 404 });
 			}
-			return Response.json({ success: true });
+			return Response.json({ success: true, newlyReadyTaskIds });
 		} catch (error) {
+			if (error instanceof TaskMilestoneError)
+				return Response.json({ error: error.promotionHint(draftId) }, { status: 400 });
+			if (error instanceof DependencyError) return Response.json({ error: error.message }, { status: 400 });
 			console.error("Error promoting draft:", error);
 			if (isCreateLockError(error) || isAmbiguousIdError(error) || isTaskLockError(error)) {
 				return Response.json({ error: error.message }, { status: 409 });
 			}
-			return Response.json({ error: "Failed to promote draft" }, { status: 500 });
+			return Response.json({ error: "草稿晋升失败" }, { status: 500 });
 		}
 	}
 
@@ -1855,7 +1855,8 @@ export class BacklogServer {
 			}
 			// Cross-branch and validation errors are client errors (400), not server errors (500)
 			const isCrossBranchError = message.includes("exists in branch");
-			const isValidationError = message.includes("not found") || message.includes("Missing required");
+			const isValidationError =
+				error instanceof DependencyError || message.includes("not found") || message.includes("Missing required");
 			const status = isCrossBranchError || isValidationError ? 400 : 500;
 			if (status === 500) {
 				console.error("Error reordering task:", error);
@@ -1892,7 +1893,7 @@ export class BacklogServer {
 			return Response.json({ success: failures.length === 0, tasks: movedTasks, changedTasks, failures });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Failed to move tasks";
-			const isValidationError = message.includes("required");
+			const isValidationError = error instanceof DependencyError || message.includes("required");
 			if (!isValidationError) {
 				console.error("Error moving tasks:", error);
 			}
@@ -2074,12 +2075,8 @@ export class BacklogServer {
 			if (!projectName) {
 				return Response.json({ error: "Project name is required" }, { status: 400 });
 			}
-			const taskPrefixError = getTaskPrefixError(
-				typeof advancedConfig.taskPrefix === "string" ? advancedConfig.taskPrefix : "",
-			);
-			if (taskPrefixError) {
-				return Response.json({ error: taskPrefixError }, { status: 400 });
-			}
+			const prefixError = getTaskPrefixError(advancedConfig.taskPrefix ?? "");
+			if (prefixError) return Response.json({ error: prefixError }, { status: 400 });
 
 			// Check if already initialized (for browser, we don't allow re-init)
 			const existingConfig = await this.core.filesystem.loadConfig();

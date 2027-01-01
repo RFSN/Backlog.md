@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { $ } from "bun";
 import { Core } from "../core/backlog.ts";
 import type { Task, TaskCreateInput } from "../types/index.ts";
@@ -404,37 +404,37 @@ describe("TUI task composer canonical persistence", () => {
 		testDir = await mkdtemp(join(tmpdir(), "backlog-tui-composer-"));
 		core = new Core(testDir);
 		await initializeTestProject(core, "TUI Composer Test");
+		await core.fs.createMilestone("release");
 	});
 
 	afterEach(async () => {
 		await rm(testDir, { recursive: true, force: true });
 	});
 
-	async function afterNextIdGenerated<T>(
+	async function afterWritePathResolved<T>(
 		setup: (id: string) => Promise<void>,
 		operation: () => Promise<T>,
 	): Promise<T> {
-		const generateNextId = core.generateNextId.bind(core);
-		let didSetup = false;
-		core.generateNextId = async (type, parent) => {
-			const id = await generateNextId(type, parent);
-			if (!didSetup) {
-				didSetup = true;
-				await setup(id);
-			}
-			return id;
+		const getTaskWritePath = core.fs.getTaskWritePath.bind(core.fs);
+		core.fs.getTaskWritePath = async (record, isDraft) => {
+			const path = await getTaskWritePath(record, isDraft);
+			await mkdir(dirname(path), { recursive: true });
+			await setup(record.id);
+			return path;
 		};
 
 		try {
 			return await operation();
 		} finally {
-			core.generateNextId = generateNextId;
+			core.fs.getTaskWritePath = getTaskWritePath;
 		}
 	}
 
 	it("routes normal and explicitly selected Draft values through canonical creation", async () => {
 		const normal = new TaskComposerController(["To Do", "Done"]);
 		normal.values.title = "Normal task";
+		normal.values.milestone = "m-0";
+		normal.values.dependencies = [];
 		const createdTask = await normal.create(async (input) => (await core.createTaskFromInput(input, false)).task);
 
 		const draft = new TaskComposerController(["To Do", "Done"]);
@@ -442,8 +442,8 @@ describe("TUI task composer canonical persistence", () => {
 		draft.values.status = "Draft";
 		const createdDraft = await draft.create(async (input) => (await core.createTaskFromInput(input, false)).task);
 
-		expect(createdTask?.id).toBe("TASK-1");
-		expect(await core.fs.loadTask("TASK-1")).not.toBeNull();
+		expect(createdTask?.id).toBe("M0-001");
+		expect(await core.fs.loadTask("M0-001")).not.toBeNull();
 		expect(createdDraft?.id).toBe("DRAFT-1");
 		expect(await core.fs.loadDraft("DRAFT-1")).not.toBeNull();
 		expect(await core.fs.loadTask("DRAFT-1")).toBeNull();
@@ -461,6 +461,7 @@ describe("TUI task composer canonical persistence", () => {
 			const resultPromise = openTaskComposer({
 				screen,
 				statuses: ["To Do", "Done"],
+				milestones: await core.fs.listMilestones(),
 				persist: async (input) => {
 					const result = await core.createTaskFromInput(input, false);
 					if (!result.filePath) throw new Error("Expected canonical task creation to return its path");
@@ -492,7 +493,14 @@ describe("TUI task composer canonical persistence", () => {
 			for (let step = 0; step < 5; step += 1) pressKey(eventScreen.focused, "tab", "\t");
 			expect(eventScreen.focused?.content).toBe("Create task");
 			pressKey(eventScreen.focused, "enter", "\r");
-			expect((await withTimeout(resultPromise, "Unicode-safe composer persistence", 1000))?.id).toBe("TASK-1");
+			await settleComposerFocus();
+			expect(eventScreen.focused?.items?.map((item) => item.content)).toEqual(["m-0 · release"]);
+			pressKey(eventScreen.focused, "enter", "\r");
+			await settleComposerFocus();
+			expect(eventScreen.focused?.items?.[0]?.content).toContain("无硬前置任务");
+			pressKey(eventScreen.focused, "space", " ");
+			pressKey(eventScreen.focused, "enter", "\r");
+			expect((await withTimeout(resultPromise, "Unicode-safe composer persistence", 1000))?.id).toBe("M0-001");
 
 			const persisted = await readFile(taskPath, "utf8");
 			// YAML escapes astral title characters, while Markdown keeps them literal. Both forms
@@ -501,8 +509,10 @@ describe("TUI task composer canonical persistence", () => {
 			expect(persisted).toContain("left Y𠮷 right");
 			expect(persisted).not.toContain("�");
 			expect(persisted).not.toContain("\\uD842");
-			expect(await core.fs.loadTask("TASK-1")).toMatchObject({
+			expect(await core.fs.loadTask("M0-001")).toMatchObject({
 				title: "AX𠮷B",
+				milestone: "m-0",
+				dependencies: [],
 				description: "left Y𠮷 right",
 			});
 		} finally {
@@ -522,13 +532,15 @@ describe("TUI task composer canonical persistence", () => {
 
 		const controller = new TaskComposerController(["To Do", "Done"]);
 		controller.values.title = "Retry without a duplicate";
+		controller.values.milestone = "m-0";
+		controller.values.dependencies = [];
 		controller.values.description = "Preserve this value";
 		const persist = async (input: TaskCreateInput) => (await core.createTaskFromInput(input, true)).task;
 
 		try {
 			expect(await controller.create(persist)).toBeNull();
-			expect(controller.error).toContain("failed");
-			expect(await core.fs.loadTask("TASK-1")).toBeNull();
+			expect(controller.error).toContain("simulated auto-commit failed");
+			expect(await core.fs.loadTask("M0-001")).toBeNull();
 			expect((await core.gitOps.getStatus()).trim()).toBe("");
 			expect(controller.values.description).toBe("Preserve this value");
 		} finally {
@@ -536,8 +548,8 @@ describe("TUI task composer canonical persistence", () => {
 		}
 
 		const retried = await controller.create(persist);
-		expect(retried?.id).toBe("TASK-1");
-		expect(await core.fs.loadTask("TASK-2")).toBeNull();
+		expect(retried?.id).toBe("M0-001");
+		expect(await core.fs.loadTask("M0-002")).toBeNull();
 		expect((await core.gitOps.getStatus()).trim()).toBe("");
 	});
 
@@ -546,7 +558,10 @@ describe("TUI task composer canonical persistence", () => {
 		const markerPath = join(testDir, "hook-started");
 		await installFailingHook(testDir, `echo attempt >> "${markerPath}"\nsleep 0.4\nexit 1`);
 
-		const creation = core.createTaskFromInput({ title: "Slow failing create" }, true);
+		const creation = core.createTaskFromInput(
+			{ title: "Slow failing create", milestone: "m-0", dependencies: [] },
+			true,
+		);
 		void creation.catch(() => undefined);
 		try {
 			await retry(
@@ -557,7 +572,7 @@ describe("TUI task composer canonical persistence", () => {
 				200,
 				25,
 			);
-			const created = await core.fs.loadTask("TASK-1");
+			const created = await core.fs.loadTask("M0-001");
 			expect(created?.filePath).toBeDefined();
 			const laterContent = "Later user edit must survive.\n";
 			await writeFile(created?.filePath as string, laterContent);
@@ -575,13 +590,13 @@ describe("TUI task composer canonical persistence", () => {
 		await initializeGitRepository(testDir);
 		await installFailingHook(
 			testDir,
-			'for file in backlog/tasks/*.md; do printf "\\nHook edit must survive.\\n" >> "$file"; done\nexit 1',
+			'for file in backlog/tasks/*/*.md; do printf "\\nHook edit must survive.\\n" >> "$file"; done\nexit 1',
 		);
 
-		const creation = core.createTaskFromInput({ title: "Hook modified" }, true);
-		await expect(creation).rejects.toThrow("TASK-1 remains in use");
+		const creation = core.createTaskFromInput({ title: "Hook modified", milestone: "m-0", dependencies: [] }, true);
+		await expect(creation).rejects.toThrow("M0-001 remains in use");
 
-		const created = await core.fs.loadTask("TASK-1");
+		const created = await core.fs.loadTask("M0-001");
 		expect(created?.filePath).toBeDefined();
 		expect(await readFile(created?.filePath as string, "utf8")).toContain("Hook edit must survive.");
 		expect((await $`git diff --cached --name-only`.cwd(testDir).text()).trim()).toBe("");
@@ -589,8 +604,8 @@ describe("TUI task composer canonical persistence", () => {
 			"?? ",
 		);
 
-		const next = await core.createTaskFromInput({ title: "Next task" }, false);
-		expect(next.task.id).toBe("TASK-2");
+		const next = await core.createTaskFromInput({ title: "Next task", milestone: "m-0", dependencies: [] }, false);
+		expect(next.task.id).toBe("M0-002");
 	});
 
 	it("preserves both file and staged state when same-path index ownership is lost", async () => {
@@ -609,15 +624,15 @@ describe("TUI task composer canonical persistence", () => {
 		try {
 			let error: Error | undefined;
 			try {
-				await core.createTaskFromInput({ title: "Lost index ownership" }, true);
+				await core.createTaskFromInput({ title: "Lost index ownership", milestone: "m-0", dependencies: [] }, true);
 			} catch (caught) {
 				error = caught instanceof Error ? caught : new Error(String(caught));
 			}
-			const created = await core.fs.loadTask("TASK-1");
-			if (!created?.filePath) throw new Error("Expected TASK-1 to remain on disk");
+			const created = await core.fs.loadTask("M0-001");
+			if (!created?.filePath) throw new Error("Expected M0-001 to remain on disk");
 
 			expect(error?.message).toContain(created.filePath);
-			expect(error?.message).toContain("TASK-1 remains in use");
+			expect(error?.message).toContain("M0-001 remains in use");
 			expect(error?.message).toContain("manual Git review is required");
 			expect(await readFile(created.filePath, "utf8")).toBe(createdContent);
 			const relativeCreatedPath = created.filePath.slice(testDir.length + 1).replaceAll("\\", "/");
@@ -626,8 +641,8 @@ describe("TUI task composer canonical persistence", () => {
 			);
 			expect((await $`git status --short -- ${created.filePath}`.cwd(testDir).text()).trim()).toStartWith("AM ");
 
-			const next = await core.createTaskFromInput({ title: "Next task" }, false);
-			expect(next.task.id).toBe("TASK-2");
+			const next = await core.createTaskFromInput({ title: "Next task", milestone: "m-0", dependencies: [] }, false);
+			expect(next.task.id).toBe("M0-002");
 		} finally {
 			core.gitOps.commitFiles = originalCommitFiles;
 		}
@@ -642,7 +657,10 @@ describe("TUI task composer canonical persistence", () => {
 		};
 
 		try {
-			const result = await core.createTaskFromInput({ title: "Staged ownership" }, true);
+			const result = await core.createTaskFromInput(
+				{ title: "Staged ownership", milestone: "m-0", dependencies: [] },
+				true,
+			);
 			const relativeCreatedPath = (result.filePath as string).slice(testDir.length + 1).replaceAll("\\", "/");
 			const committedContent = await $`git show HEAD:${relativeCreatedPath}`.cwd(testDir).text();
 			expect(committedContent).not.toContain("Later worktree edit must not be committed.");
@@ -672,7 +690,7 @@ describe("TUI task composer canonical persistence", () => {
 		await $`git config user.signingKey ${signingKeyPath}`.cwd(testDir).quiet();
 		await $`git config commit.gpgSign true`.cwd(testDir).quiet();
 
-		const result = await core.createTaskFromInput({ title: "Signed task" }, true);
+		const result = await core.createTaskFromInput({ title: "Signed task", milestone: "m-0", dependencies: [] }, true);
 		const relativeCreatedPath = (result.filePath as string).slice(testDir.length + 1).replaceAll("\\", "/");
 		const rawCommit = await $`git cat-file commit HEAD`.cwd(testDir).text();
 
@@ -716,7 +734,7 @@ describe("TUI task composer canonical persistence", () => {
 		};
 
 		try {
-			await core.createTaskFromInput({ title: "Legacy hook runner" }, true);
+			await core.createTaskFromInput({ title: "Legacy hook runner", milestone: "m-0", dependencies: [] }, true);
 			const marker = (await readFile(markerPath, "utf8")).trim().split("\n");
 			expect(hookRunCalls).toBe(0);
 			expect(marker[0]).toContain("backlog-git-commit-");
@@ -748,7 +766,10 @@ describe("TUI task composer canonical persistence", () => {
 
 		try {
 			const beforeCount = Number((await $`git rev-list --count HEAD`.cwd(testDir).text()).trim());
-			const result = await core.createTaskFromInput({ title: "Concurrent head" }, true);
+			const result = await core.createTaskFromInput(
+				{ title: "Concurrent head", milestone: "m-0", dependencies: [] },
+				true,
+			);
 			const relativeCreatedPath = (result.filePath as string).slice(testDir.length + 1).replaceAll("\\", "/");
 
 			expect(advanced).toBe(true);
@@ -780,24 +801,27 @@ describe("TUI task composer canonical persistence", () => {
 		const mergeHeadBefore = (await $`git rev-parse MERGE_HEAD`.cwd(testDir).text()).trim();
 		const mergeIndexBefore = await $`git ls-files -u -- merge-state.txt`.cwd(testDir).text();
 
-		await expect(core.createTaskFromInput({ title: "Blocked by merge" }, true)).rejects.toThrow(
-			"Git merge is in progress",
-		);
+		await expect(
+			core.createTaskFromInput({ title: "Blocked by merge", milestone: "m-0", dependencies: [] }, true),
+		).rejects.toThrow("Git merge is in progress");
 
 		expect((await $`git rev-parse HEAD`.cwd(testDir).text()).trim()).toBe(headBefore);
 		expect((await $`git rev-parse MERGE_HEAD`.cwd(testDir).text()).trim()).toBe(mergeHeadBefore);
 		expect(await $`git ls-files -u -- merge-state.txt`.cwd(testDir).text()).toBe(mergeIndexBefore);
-		expect(await core.fs.loadTask("TASK-1")).toBeNull();
+		expect(await core.fs.loadTask("M0-001")).toBeNull();
 	});
 
 	it("keeps hook-staged unrelated paths out while committing hook-staged task changes", async () => {
 		await initializeGitRepository(testDir);
 		await installFailingHook(
 			testDir,
-			'for file in backlog/tasks/*.md; do printf "\\nHook-owned task edit.\\n" >> "$file"; git add "$file"; done\nprintf "Unrelated hook bytes.\\n" > hook-unrelated.txt\ngit add hook-unrelated.txt\nexit 0',
+			'for file in backlog/tasks/*/*.md; do printf "\\nHook-owned task edit.\\n" >> "$file"; git add "$file"; done\nprintf "Unrelated hook bytes.\\n" > hook-unrelated.txt\ngit add hook-unrelated.txt\nexit 0',
 		);
 
-		const result = await core.createTaskFromInput({ title: "Constrained hook" }, true);
+		const result = await core.createTaskFromInput(
+			{ title: "Constrained hook", milestone: "m-0", dependencies: [] },
+			true,
+		);
 		const relativeCreatedPath = (result.filePath as string).slice(testDir.length + 1).replaceAll("\\", "/");
 		const committedTask = await $`git show HEAD:${relativeCreatedPath}`.cwd(testDir).text();
 		const unrelatedLookup = await $`git cat-file -e HEAD:hook-unrelated.txt`.cwd(testDir).nothrow().quiet();
@@ -814,20 +838,23 @@ describe("TUI task composer canonical persistence", () => {
 		await installHook(
 			testDir,
 			"pre-commit",
-			'for file in backlog/tasks/*.md; do printf "\\nPre-commit bytes.\\n" >> "$file"; git add "$file"; done',
+			'for file in backlog/tasks/*/*.md; do printf "\\nPre-commit bytes.\\n" >> "$file"; git add "$file"; done',
 		);
 		await installHook(
 			testDir,
 			"prepare-commit-msg",
-			'for file in backlog/tasks/*.md; do printf "\\nPrepare-message bytes.\\n" >> "$file"; git add "$file"; done',
+			'for file in backlog/tasks/*/*.md; do printf "\\nPrepare-message bytes.\\n" >> "$file"; git add "$file"; done',
 		);
 		await installHook(
 			testDir,
 			"commit-msg",
-			'for file in backlog/tasks/*.md; do printf "\\nCommit-message bytes.\\n" >> "$file"; git add "$file"; done',
+			'for file in backlog/tasks/*/*.md; do printf "\\nCommit-message bytes.\\n" >> "$file"; git add "$file"; done',
 		);
 
-		const result = await core.createTaskFromInput({ title: "Hook phase boundary" }, true);
+		const result = await core.createTaskFromInput(
+			{ title: "Hook phase boundary", milestone: "m-0", dependencies: [] },
+			true,
+		);
 		const relativeCreatedPath = (result.filePath as string).slice(testDir.length + 1).replaceAll("\\", "/");
 		const committedTask = await $`git show HEAD:${relativeCreatedPath}`.cwd(testDir).text();
 		const worktreeTask = await readFile(result.filePath as string, "utf8");
@@ -857,7 +884,7 @@ describe("TUI task composer canonical persistence", () => {
 			`if git diff --cached --quiet -- unrelated.txt; then printf "missing\\n" > "${postCommitPath}"; else printf "visible\\n" > "${postCommitPath}"; fi\ngit add "${postCommitPath}"`,
 		);
 
-		await core.createTaskFromInput({ title: "Real post-commit index" }, true);
+		await core.createTaskFromInput({ title: "Real post-commit index", milestone: "m-0", dependencies: [] }, true);
 
 		expect(await readFile(postCommitPath, "utf8")).toBe("visible\n");
 		expect(await $`git show :unrelated.txt`.cwd(testDir).text()).toBe("staged user bytes\n");
@@ -867,6 +894,7 @@ describe("TUI task composer canonical persistence", () => {
 	});
 
 	for (const status of ["To Do", "Draft"] as const) {
+		const scope = status === "Draft" ? {} : { milestone: "m-0", dependencies: [] };
 		it(`compensates a ${status === "Draft" ? "draft" : "task"} safely when index reconciliation prevents the commit`, async () => {
 			await initializeGitRepository(testDir);
 			const originalRestore = core.gitOps.restoreIndexEntriesIfMatches.bind(core.gitOps);
@@ -880,11 +908,11 @@ describe("TUI task composer canonical persistence", () => {
 			const beforeHead = (await $`git rev-parse HEAD`.cwd(testDir).text()).trim();
 
 			try {
-				await expect(core.createTaskFromInput({ title: "Reconcile safely", status }, true)).rejects.toThrow(
+				await expect(core.createTaskFromInput({ title: "Reconcile safely", status, ...scope }, true)).rejects.toThrow(
 					"index reconciliation failure",
 				);
 				expect((await $`git rev-parse HEAD`.cwd(testDir).text()).trim()).toBe(beforeHead);
-				expect(status === "Draft" ? await core.fs.loadDraft("DRAFT-1") : await core.fs.loadTask("TASK-1")).toBeNull();
+				expect(status === "Draft" ? await core.fs.loadDraft("DRAFT-1") : await core.fs.loadTask("M0-001")).toBeNull();
 				expect((await core.gitOps.getStatus()).trim()).toBe("");
 			} finally {
 				core.gitOps.restoreIndexEntriesIfMatches = originalRestore;
@@ -893,6 +921,7 @@ describe("TUI task composer canonical persistence", () => {
 	}
 
 	for (const status of ["To Do", "Draft"] as const) {
+		const scope = status === "Draft" ? {} : { milestone: "m-0", dependencies: [] };
 		it(`does not publish a ${status === "Draft" ? "draft" : "task"} when pre-write index inspection fails`, async () => {
 			await initializeGitRepository(testDir);
 			const originalGetIndexEntries = core.gitOps.getIndexEntries.bind(core.gitOps);
@@ -903,11 +932,11 @@ describe("TUI task composer canonical persistence", () => {
 			};
 
 			try {
-				await expect(core.createTaskFromInput({ title: "Index inspection", status }, true)).rejects.toThrow(
+				await expect(core.createTaskFromInput({ title: "Index inspection", status, ...scope }, true)).rejects.toThrow(
 					"index inspection failure",
 				);
 				expect(calls).toBe(1);
-				expect(status === "Draft" ? await core.fs.loadDraft("DRAFT-1") : await core.fs.loadTask("TASK-1")).toBeNull();
+				expect(status === "Draft" ? await core.fs.loadDraft("DRAFT-1") : await core.fs.loadTask("M0-001")).toBeNull();
 				expect((await core.gitOps.getStatus()).trim()).toBe("");
 			} finally {
 				core.gitOps.getIndexEntries = originalGetIndexEntries;
@@ -916,11 +945,12 @@ describe("TUI task composer canonical persistence", () => {
 	}
 
 	for (const status of ["To Do", "Draft"] as const) {
+		const scope = status === "Draft" ? {} : { milestone: "m-0", dependencies: [] };
 		it(`does not retain a staged phantom when a ${status === "Draft" ? "draft" : "task"} is staged immediately after publication`, async () => {
 			await initializeGitRepository(testDir);
 			await installFailingHook(
 				testDir,
-				'for file in backlog/tasks/*.md backlog/drafts/*.md; do test -e "$file" && rm "$file"; done\nexit 1',
+				`for file in backlog/tasks/*/*.md backlog/drafts/*.md; do test -e "$file" && rm "\${file:?}" && echo "$file" > .git/removed-task; done\nexit 1`,
 			);
 			const save = status === "Draft" ? core.fs.saveDraft.bind(core.fs) : core.fs.saveTask.bind(core.fs);
 			const method = status === "Draft" ? "saveDraft" : "saveTask";
@@ -931,19 +961,108 @@ describe("TUI task composer canonical persistence", () => {
 			};
 
 			try {
-				await expect(core.createTaskFromInput({ title: "Snapshot race", status }, true)).rejects.toThrow();
-				expect(status === "Draft" ? await core.fs.loadDraft("DRAFT-1") : await core.fs.loadTask("TASK-1")).toBeNull();
+				await expect(core.createTaskFromInput({ title: "Snapshot race", status, ...scope }, true)).rejects.toThrow();
+				expect((await readFile(join(testDir, ".git", "removed-task"), "utf8")).trim()).toBe(
+					status === "Draft" ? "backlog/drafts/draft-1 - Snapshot-race.md" : "backlog/tasks/m-0 - release/M0-001.md",
+				);
+				expect(status === "Draft" ? await core.fs.loadDraft("DRAFT-1") : await core.fs.loadTask("M0-001")).toBeNull();
 				expect((await $`git diff --cached --name-only`.cwd(testDir).text()).trim()).toBe("");
 				expect((await core.gitOps.getStatus()).trim()).toBe("");
 
 				await rm(join(testDir, ".git", "hooks", "pre-commit"));
-				const retry = await core.createTaskFromInput({ title: "Snapshot retry", status }, false);
-				expect(retry.task.id).toBe(status === "Draft" ? "DRAFT-1" : "TASK-1");
+				const retry = await core.createTaskFromInput({ title: "Snapshot retry", status, ...scope }, false);
+				expect(retry.task.id).toBe(status === "Draft" ? "DRAFT-1" : "M0-001");
 			} finally {
 				core.fs[method] = save;
 			}
 		});
 	}
+
+	it("旧请求回滚时保留另一请求已重建的同路径同内容任务", async () => {
+		await initializeGitRepository(testDir);
+		const path = "backlog/tasks/m-0 - release/M0-001.md";
+		await installFailingHook(
+			testDir,
+			`set -e
+file="${path}"
+cp "$file" .git/original
+rm "\${file:?}"
+touch .git/removed
+for i in $(seq 1 150); do test -f .git/release && exit 1; sleep 0.03; done
+exit 1`,
+		);
+		const replacement = new Core(testDir);
+		const rollbackWaiting = Promise.withResolvers<void>();
+		const record = task({ milestone: "m-0" });
+		const failed = core.createTask(record, true).then(
+			() => "",
+			(error) => String(error),
+		);
+		try {
+			await retry(
+				async () => {
+					if (!(await Bun.file(join(testDir, ".git/removed")).exists())) throw Error("钩子尚未删除文件");
+				},
+				14,
+				30,
+			);
+			const acquire = core.withCreateLock.bind(core);
+			core.withCreateLock = (fn) => {
+				rollbackWaiting.resolve();
+				return acquire(fn);
+			};
+			const save = replacement.fs.saveTask.bind(replacement.fs);
+			replacement.fs.saveTask = async (next) => {
+				expect(next.id).toBe("M0-001");
+				await Bun.write(join(testDir, ".git/release"), "release");
+				await withTimeout(rollbackWaiting.promise, "旧请求等待创建锁", 3000);
+				return save(next);
+			};
+			const created = await replacement.createTask(record, false);
+			expect(created).toBe(join(testDir, path));
+			const message = await failed;
+			expect(await readFile(created)).toEqual(await readFile(join(testDir, ".git/original")));
+			expect(await $`git show :${path}`.cwd(testDir).text()).toBe(await readFile(created, "utf8"));
+			expect(message).toContain("M0-001");
+			expect(message).toContain("复核");
+		} finally {
+			await Bun.write(join(testDir, ".git/release"), "release");
+			await failed;
+			replacement.disposeContentStore();
+			replacement.disposeSearchService();
+		}
+	});
+
+	it("失败钩子删除工作区文件后保留同路径的外部暂存内容", async () => {
+		await initializeGitRepository(testDir);
+		const path = "backlog/tasks/m-0 - release/M0-001.md";
+		await installFailingHook(
+			testDir,
+			`set -e
+file="${path}"
+printf '外部暂存内容' > "$file"
+GIT_INDEX_FILE="$PWD/.git/index" git add -- "$file"
+rm "\${file:?}"
+exit 1`,
+		);
+
+		const creation = core.createTaskFromInput({ title: "并发暂存", milestone: "m-0", dependencies: [] }, true);
+		await expect(creation).rejects.toThrow("manual Git review is required");
+		expect(await Bun.file(join(testDir, path)).exists()).toBe(false);
+		expect(await $`git show :${path}`.cwd(testDir).text()).toBe("外部暂存内容");
+		const message = await creation.then(
+			() => "",
+			(error) => String(error),
+		);
+		expect(message).toContain("工作区文件缺失");
+		expect(message).not.toContain("remains in use");
+		await rm(join(testDir, ".git/hooks/pre-commit"));
+		await expect(
+			core.createTaskFromInput({ title: "再次创建", milestone: "m-0", dependencies: [] }, true),
+		).rejects.toThrow("暂存");
+		expect(await Bun.file(join(testDir, path)).exists()).toBe(false);
+		expect(await $`git show :${path}`.cwd(testDir).text()).toBe("外部暂存内容");
+	});
 
 	it("does not inspect Git index ownership when auto-commit is disabled", async () => {
 		let calls = 0;
@@ -954,32 +1073,36 @@ describe("TUI task composer canonical persistence", () => {
 		};
 
 		try {
-			const result = await core.createTaskFromInput({ title: "Filesystem-only create" }, false);
-			expect(result.task.id).toBe("TASK-1");
+			const result = await core.createTaskFromInput(
+				{ title: "Filesystem-only create", milestone: "m-0", dependencies: [] },
+				false,
+			);
+			expect(result.task.id).toBe("M0-001");
 			expect(calls).toBe(0);
-			expect(await core.fs.loadTask("TASK-1")).not.toBeNull();
+			expect(await core.fs.loadTask("M0-001")).not.toBeNull();
 		} finally {
 			core.gitOps.getIndexEntries = originalGetIndexEntries;
 		}
 	});
 
 	for (const status of ["To Do", "Draft"] as const) {
+		const scope = status === "Draft" ? {} : { milestone: "m-0", dependencies: [] };
 		const kind = status === "Draft" ? "draft" : "task";
-		const folder = status === "Draft" ? "drafts" : "tasks";
-		const firstId = status === "Draft" ? "DRAFT-1" : "TASK-1";
+		const folder = status === "Draft" ? "drafts" : "tasks/m-0 - release";
+		const fileName = status === "Draft" ? "draft-1 - Preexisting.md" : "M0-001.md";
+		const firstId = status === "Draft" ? "DRAFT-1" : "M0-001";
 
 		it(`refuses to create a ${kind} over a file that appears at its path after the ID is chosen`, async () => {
-			const fileName = `${kind}-1 - Preexisting.md`;
 			const preExistingPath = join(testDir, "backlog", folder, fileName);
 			const preExistingContent = "This is not a parseable record and must stay as it is.\n";
 
-			await afterNextIdGenerated(
+			await afterWritePathResolved(
 				async (id) => {
 					expect(id).toBe(firstId);
 					await writeFile(preExistingPath, preExistingContent);
 				},
 				async () =>
-					await expect(core.createTaskFromInput({ title: "Preexisting", status }, false)).rejects.toThrow(
+					await expect(core.createTaskFromInput({ title: "Preexisting", status, ...scope }, false)).rejects.toThrow(
 						`${fileName}: another file already exists at that path`,
 					),
 			);
@@ -988,15 +1111,29 @@ describe("TUI task composer canonical persistence", () => {
 			expect(await readdir(join(testDir, "backlog", folder))).toEqual([fileName]);
 		});
 
+		it(`自动提交创建${kind}时保护仅存于索引的同路径内容`, async () => {
+			await initializeGitRepository(testDir);
+			const path = `backlog/${folder}/${fileName}`;
+			const file = join(testDir, path);
+			await Bun.write(file, "外部暂存");
+			await $`git add -- ${path}`.cwd(testDir).quiet();
+			await rm(file);
+			const before = await $`git rev-parse HEAD`.cwd(testDir).text();
+			await expect(core.createTaskFromInput({ title: "Preexisting", status, ...scope }, true)).rejects.toThrow("暂存");
+			expect(await Bun.file(file).exists()).toBe(false);
+			expect(await $`git show :${path}`.cwd(testDir).text()).toBe("外部暂存");
+			expect(await $`git rev-parse HEAD`.cwd(testDir).text()).toBe(before);
+		});
+
 		it(`leaves the file and the Git index untouched when a ${kind} create is refused`, async () => {
 			await initializeGitRepository(testDir);
-			const relativePath = `backlog/${folder}/${kind}-1 - Preexisting.md`;
+			const relativePath = `backlog/${folder}/${fileName}`;
 			const targetPath = join(testDir, relativePath);
 			const baselineContent = "HEAD baseline bytes.\n";
 			const stagedContent = "Prior staged user bytes.\n";
 			const worktreeContent = "Prior unstaged user bytes.\n";
 			let headBefore = "";
-			await afterNextIdGenerated(
+			await afterWritePathResolved(
 				async (id) => {
 					expect(id).toBe(firstId);
 					await writeFile(targetPath, baselineContent);
@@ -1008,7 +1145,7 @@ describe("TUI task composer canonical persistence", () => {
 					headBefore = (await $`git rev-parse HEAD`.cwd(testDir).text()).trim();
 				},
 				async () =>
-					await expect(core.createTaskFromInput({ title: "Preexisting", status }, true)).rejects.toThrow(
+					await expect(core.createTaskFromInput({ title: "Preexisting", status, ...scope }, true)).rejects.toThrow(
 						"another file already exists at that path",
 					),
 			);
@@ -1030,7 +1167,7 @@ describe("TUI task composer canonical persistence", () => {
 			await writeFile(unrelatedPath, "staged user work\n");
 			await $`git add unrelated.txt`.cwd(testDir).quiet();
 
-			const result = await core.createTaskFromInput({ title: `Created ${status}`, status }, true);
+			const result = await core.createTaskFromInput({ title: `Created ${status}`, status, ...scope }, true);
 
 			expect(await readFile(unrelatedPath, "utf8")).toBe("staged user work\n");
 			expect(await $`git show :unrelated.txt`.cwd(testDir).text()).toBe("staged user work\n");
@@ -1047,9 +1184,15 @@ describe("TUI task composer canonical persistence", () => {
 			await $`git commit -m "add unrelated baseline"`.cwd(testDir).quiet();
 			await writeFile(unrelatedPath, "staged user work\n");
 			await $`git add unrelated.txt`.cwd(testDir).quiet();
-			await installFailingHook(testDir);
+			await installFailingHook(
+				testDir,
+				"git -c core.quotePath=false diff --cached --name-only > .git/failed-paths\nexit 1",
+			);
 
-			await expect(core.createTaskFromInput({ title: `Failed ${status}`, status }, true)).rejects.toThrow();
+			await expect(core.createTaskFromInput({ title: `Failed ${status}`, status, ...scope }, true)).rejects.toThrow();
+			expect((await readFile(join(testDir, ".git", "failed-paths"), "utf8")).trim()).toBe(
+				status === "Draft" ? "backlog/drafts/draft-1 - Failed-Draft.md" : "backlog/tasks/m-0 - release/M0-001.md",
+			);
 
 			expect(await readFile(unrelatedPath, "utf8")).toBe("staged user work\n");
 			expect(await $`git show :unrelated.txt`.cwd(testDir).text()).toBe("staged user work\n");
@@ -1068,9 +1211,13 @@ describe("TUI task composer canonical persistence", () => {
 		);
 		const beforeCount = Number((await $`git rev-list --count HEAD`.cwd(testDir).text()).trim());
 
-		const result = await core.createTaskFromInput({ title: "Transient retry" }, true);
+		const result = await core.createTaskFromInput(
+			{ title: "Transient retry", milestone: "m-0", dependencies: [] },
+			true,
+		);
 
-		expect(result.task.id).toBe("TASK-1");
+		expect(await Bun.file(counterPath).exists()).toBe(true);
+		expect(result.task.id).toBe("M0-001");
 		expect(Number((await $`git rev-list --count HEAD`.cwd(testDir).text()).trim())).toBe(beforeCount + 1);
 		expect((await core.gitOps.getStatus()).trim()).toBe("");
 	});
@@ -1084,13 +1231,15 @@ describe("TUI task composer canonical persistence", () => {
 		try {
 			const controller = new TaskComposerController(["To Do", "Done"]);
 			controller.values.title = "Watched task";
+			controller.values.milestone = "m-0";
+			controller.values.dependencies = [];
 			const created = await controller.create(async (input) => (await core.createTaskFromInput(input, false)).task);
 			expect(created).not.toBeNull();
 
 			const optimistic = upsertBoardTask([], created as Task);
 			const watched = await withTimeout(added, "TUI composer watcher delivery", 3000);
 			const reconciled = upsertBoardTask(optimistic, watched);
-			expect(reconciled.map((candidate) => candidate.id)).toEqual(["TASK-1"]);
+			expect(reconciled.map((candidate) => candidate.id)).toEqual(["M0-001"]);
 		} finally {
 			watcher.stop();
 		}

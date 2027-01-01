@@ -157,7 +157,10 @@ describe("due date persistence operations", () => {
 	});
 
 	it("creates, updates, and clears a task due date", async () => {
+		const milestone = await core.filesystem.createMilestone("Release");
 		const { task } = await core.createTaskFromInput({
+			milestone: milestone.id,
+			dependencies: [],
 			title: "Deadline task",
 			dueDate: "2026-08-10",
 		});

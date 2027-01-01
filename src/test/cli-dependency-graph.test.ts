@@ -16,19 +16,22 @@ async function runCli(args: string[], cwd = TEST_DIR) {
 }
 
 async function addTask(id: string, title: string, dependencies: string[] = []) {
-	await core.createTask(
-		{ id, title, status: "To Do", assignee: [], createdDate: "2026-07-14 09:30", labels: [], dependencies },
-		false,
-	);
+	await core.filesystem.saveTask({
+		id,
+		title,
+		status: "To Do",
+		assignee: [],
+		createdDate: "2026-07-14 09:30",
+		labels: [],
+		dependencies,
+	});
 }
 
-/** The dependency-graph block of `task view --plain`, without the surrounding detail sections. */
 function graphSection(stdout: string): string[] {
 	const lines = stdout.split("\n");
 	const start = lines.indexOf("Dependency Graph:");
 	if (start === -1) return [];
-	// Everything after the heading and its rule, up to whatever section comes next. The direction
-	// headings carry counts in parentheses, so they never look like a top-level section heading.
+
 	const body = lines.slice(start + 2);
 	const next = body.findIndex((line) => /^[A-Z][A-Za-z ]+:$/.test(line));
 	const section = next === -1 ? body : body.slice(0, next);
@@ -72,20 +75,22 @@ describe("CLI dependency graph", () => {
 		await addTask("task-1", "Foundation");
 		await addTask("task-2", "Selected", ["task-1"]);
 
-		// The graph says everything the raw ID list would, so no plain output repeats it.
 		const viewed = (await runCli(["task", "view", "2", "--plain"])).stdout.toString();
 		expect(viewed).not.toContain("Dependencies: ");
 		expect(viewed).toContain("Dependency Graph:");
 		expect(viewed.indexOf("Dependency Graph:")).toBeLessThan(viewed.indexOf("Description:"));
 
-		// A write confirmation is the same serializer, so it renders the identical layout.
 		const edited = (await runCli(["task", "edit", "2", "--plain", "-l", "graph"])).stdout.toString();
 		expect(edited).not.toContain("Dependencies: ");
 		expect(edited).toContain("Dependency Graph:");
 		expect(edited).toContain("└─ TASK-1 - Foundation [To Do]");
 		expect(edited.indexOf("Dependency Graph:")).toBeLessThan(edited.indexOf("Description:"));
 
-		const created = (await runCli(["task", "create", "Third", "--dep", "task-1", "--plain"])).stdout.toString();
+		await core.filesystem.createMilestone("依赖图");
+		const created = (
+			await runCli(["task", "create", "Third", "-m", "m-0", "--dep", "task-1", "--plain"])
+		).stdout.toString();
+		expect(created).toContain("Task M0-001 - Third");
 		expect(created).toContain("Dependency Graph:");
 		expect(created).toContain("└─ TASK-1 - Foundation [To Do]");
 	});
@@ -116,8 +121,6 @@ describe("CLI dependency graph", () => {
 	});
 
 	it("terminates a cycle instead of repeating it", async () => {
-		// Validation refuses to create a cycle, so store one directly as the legacy defect
-		// `backlog doctor` reports; the graph must still render it honestly.
 		await addTask("task-1", "Selected", ["task-2"]);
 		await addTask("task-2", "Second", ["task-1"]);
 
@@ -252,8 +255,6 @@ describe("CLI dependency graph", () => {
 			expect(Object.keys(entry.data)).not.toContain("dependencies");
 		}
 
-		// Only the compact machine-readable payloads must stay unchanged; the plain confirmation is
-		// deliberately the same detail layout as task view.
 		const edited = await runCli(["task", "edit", "2", "--plain", "-l", "graph"]);
 		expect(edited.exitCode).toBe(0);
 		expect(edited.stdout.toString()).toContain("Dependency Graph:");
@@ -268,7 +269,7 @@ describe("CLI dependency graph", () => {
 		}
 
 		const lines = graphSection((await runCli(["task", "view", "60", "--plain"])).stdout.toString());
-		// 59 dependencies, 20 dependents, two headings, one blank separator: every node exactly once.
+
 		expect(lines).toHaveLength(59 + 20 + 3);
 		expect(lines[0]).toBe("Depends on (1 direct, 59 total):");
 		expect(lines.find((line) => line.startsWith("Dependents"))).toBe("Dependents (20 direct, 20 total):");

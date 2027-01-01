@@ -100,7 +100,7 @@ export class SearchService {
 		const allowedTypes = new Set<SearchResultType>(
 			types && types.length > 0 ? types : ["task", "document", "decision"],
 		);
-		const matchesTaskFilters = createTaskFilterMatcher(filters ?? {});
+		const matchesTaskFilters = createTaskFilterMatcher({ ...filters, query: trimmedQuery });
 
 		if (trimmedQuery === "") {
 			return this.collectWithoutQuery(allowedTypes, matchesTaskFilters, limit);

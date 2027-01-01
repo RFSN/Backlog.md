@@ -84,6 +84,7 @@ function formatDependencyGraphBlock(task: TaskDetail): string[] {
 
 export function formatTaskPlainText(task: TaskDetail, options: TaskPlainTextOptions = {}): string {
 	const lines: string[] = [];
+	if (task.newlyReadyTaskIds) lines.push(`新增就绪待办：${task.newlyReadyTaskIds.join(", ") || "无"}`);
 	const filePath = options.filePathOverride ?? task.filePath;
 
 	if (filePath) {

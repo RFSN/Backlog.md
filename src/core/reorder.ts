@@ -99,6 +99,7 @@ export interface ResolveOrdinalConflictsOptions {
 	defaultStep?: number;
 	startOrdinal?: number;
 	forceSequential?: boolean;
+	fixedIds?: ReadonlySet<string>;
 }
 
 export function resolveOrdinalConflicts<T extends { id: string; ordinal?: number }>(
@@ -115,6 +116,10 @@ export function resolveOrdinalConflicts<T extends { id: string; ordinal?: number
 	for (let index = 0; index < tasks.length; index += 1) {
 		const task = tasks[index];
 		if (!task) {
+			continue;
+		}
+		if (options.fixedIds?.has(task.id)) {
+			lastOrdinal = task.ordinal;
 			continue;
 		}
 		let assigned: number;

@@ -106,16 +106,15 @@ describe("resolveOrdinalConflicts", () => {
 describe("Core.reorderTask", () => {
 	const createTasks = async (tasks: Array<[string, string, number?, Partial<Task>?]>) => {
 		for (const [id, status, ordinal, overrides] of tasks) {
-			await core.createTask(buildTask(id, status, ordinal, overrides), false);
+			await core.filesystem.saveTask(buildTask(id, status, ordinal, overrides));
 		}
 	};
 
 	it("preserves updatedDate when editing only ordinal", async () => {
-		await core.createTask(
+		await core.filesystem.saveTask(
 			buildTask("task-1", "To Do", 1000, {
 				updatedDate: "2025-01-02 12:00",
 			}),
-			false,
 		);
 
 		await core.updateTaskFromInput("task-1", { ordinal: 2000 }, false);
@@ -126,7 +125,7 @@ describe("Core.reorderTask", () => {
 	});
 
 	it("does not add updatedDate when editing only ordinal on a task without one", async () => {
-		await core.createTask(buildTask("task-1", "To Do", 1000), false);
+		await core.filesystem.saveTask(buildTask("task-1", "To Do", 1000));
 
 		await core.updateTaskFromInput("task-1", { ordinal: 2000 }, false);
 
@@ -136,11 +135,10 @@ describe("Core.reorderTask", () => {
 	});
 
 	it("updates updatedDate when ordinal changes with another task field", async () => {
-		await core.createTask(
+		await core.filesystem.saveTask(
 			buildTask("task-1", "To Do", 1000, {
 				updatedDate: "2025-01-02 12:00",
 			}),
-			false,
 		);
 
 		await core.updateTaskFromInput("task-1", { ordinal: 2000, title: "Updated Task" }, false);

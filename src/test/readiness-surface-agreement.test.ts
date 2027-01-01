@@ -14,30 +14,18 @@ import { createUniqueTestDir, initializeFilesystemTestProject, safeCleanup, with
 
 const CLI_PATH = getTestCliPath();
 
-/**
- * Readiness is derived once in core, and every surface renders that one verdict. These tests pin
- * the agreement on a single project covering each way the question can be answered: a dependency
- * completed and filed away, an unfinished chain, a dependency nothing claims, a dependency more
- * than one record claims, and a task that is already finished.
- */
 describe("readiness agreement across surfaces", () => {
 	let testDir: string;
 	let core: Core;
-	let mcpServer: McpServer;
+	let mcpServer: McpServer | null = null;
 	let server: BacklogServer | null;
 	let handlers: { handleGetTask(taskId: string): Promise<Response> };
 
-	/** The verdict every surface has to reach for this project, by task ID. */
 	const expectedReadiness: Record<string, boolean> = {
-		// Its only dependency was completed and moved into backlog/completed.
 		"TASK-2": true,
-		// Unfinished with no dependencies at all.
 		"TASK-3": true,
-		// Waits on unfinished TASK-3.
 		"TASK-4": false,
-		// Names a dependency nothing claims.
 		"TASK-5": false,
-		// Already finished, so it is neither ready to start nor blocked.
 		"TASK-6": false,
 	};
 
@@ -54,13 +42,18 @@ describe("readiness agreement across surfaces", () => {
 		core = new Core(testDir);
 		await initializeFilesystemTestProject(core, "Readiness Agreement");
 
-		// Dates come from the run clock so the fixture never ages into a different meaning.
 		const createdDate = new Date().toISOString().slice(0, 10);
 		const addTask = async (id: string, title: string, status: string, dependencies: string[] = []) => {
-			await core.createTask(
-				{ id, title, status, assignee: [], labels: [], dependencies, createdDate, rawContent: "" },
-				false,
-			);
+			await core.filesystem.saveTask({
+				id,
+				title,
+				status,
+				assignee: [],
+				labels: [],
+				dependencies,
+				createdDate,
+				rawContent: "",
+			});
 		};
 
 		await addTask("task-1", "Completed dependency", "Done");
@@ -70,8 +63,6 @@ describe("readiness agreement across surfaces", () => {
 		await addTask("task-5", "Waits on nothing known", "To Do", ["task-404"]);
 		await addTask("task-6", "Already finished", "Done");
 
-		// The dependency leaves the active corpus: only its location in backlog/completed still says
-		// the work is finished.
 		expect(await core.archiveTask("task-1", false)).toBe(true);
 
 		mcpServer = new McpServer(testDir, "Test instructions");
@@ -86,17 +77,16 @@ describe("readiness agreement across surfaces", () => {
 	afterEach(async () => {
 		await server?.stop();
 		server = null;
-		await mcpServer.stop();
-		core.disposeSearchService();
-		core.disposeContentStore();
+		await mcpServer?.stop();
+		mcpServer = null;
+		core?.disposeSearchService();
+		core?.disposeContentStore();
 		await safeCleanup(testDir);
 	});
 
 	const runCli = async (args: string[]) => await $`bun ${[CLI_PATH, ...args]}`.cwd(testDir).nothrow().quiet();
 
 	const tuiCorpus = async (): Promise<TaskCorpus> => ({
-		// The corpus the interactive task list resolves against: the working copy it displays plus
-		// the completed records it loads alongside the milestone metadata.
 		tasks: await core.queryTasks({ includeCrossBranch: false }),
 		archivedTasks: await core.filesystem.listArchivedTasks(),
 		statuses: (await core.filesystem.loadConfig())?.statuses,
@@ -149,23 +139,21 @@ describe("readiness agreement across surfaces", () => {
 			missingDependencies: ["task-404"],
 		});
 
-		// A finished task is neither ready to start nor blocked.
 		const finishedDetail = await detailFor("6");
 		expect(finishedDetail.isReady).toBe(false);
 		expect(finishedDetail.readiness.isBlocked).toBe(false);
 	});
 
 	it("returns the same verdicts through MCP, the browser detail read, and the interactive corpus", async () => {
+		if (!mcpServer) throw new Error("MCP 服务未初始化");
 		const mcpResult = await mcpServer.testInterface.callTool({
 			params: { name: "task_list", arguments: { ready: true } },
 		});
-		// One content item per status group, so the whole result is the list.
+
 		const mcpOutput = (mcpResult.content as Array<{ text?: string }>).map((item) => item.text ?? "").join("\n");
 		for (const id of readyIds) expect(mcpOutput).toContain(id);
 		for (const id of notReadyIds) expect(mcpOutput).not.toContain(id);
 
-		// What the browser is handed when it opens a task: the modal renders this, it does not
-		// resolve anything of its own.
 		for (const [id, isReady] of Object.entries(expectedReadiness)) {
 			const response = await withTimeout(handlers.handleGetTask(id), `task detail ${id}`, 5_000);
 			expect(response.status).toBe(200);
@@ -179,7 +167,6 @@ describe("readiness agreement across surfaces", () => {
 		);
 		expect(interactiveVerdicts).toMatchObject(expectedReadiness);
 
-		// And the line the interactive detail pane renders comes from that same derived field.
 		const blocked = corpus.tasks.find((task) => task.id === "TASK-4");
 		if (!blocked) throw new Error("Expected TASK-4 in the interactive corpus");
 		expect(generateDetailContent(toTaskDetail(blocked, corpus)).bodyContent.join("\n")).toContain(
@@ -189,34 +176,27 @@ describe("readiness agreement across surfaces", () => {
 
 	it("fails closed on a dependency identity more than one record claims", async () => {
 		const createdDate = new Date().toISOString().slice(0, 10);
-		await core.createTask(
-			{
-				id: "task-7",
-				title: "Contested identity",
-				status: "Done",
-				assignee: [],
-				labels: [],
-				dependencies: [],
-				createdDate,
-				rawContent: "",
-			},
-			false,
-		);
-		await core.createTask(
-			{
-				id: "task-8",
-				title: "Waits on the contested identity",
-				status: "To Do",
-				assignee: [],
-				labels: [],
-				dependencies: ["task-7"],
-				createdDate,
-				rawContent: "",
-			},
-			false,
-		);
-		// A second file claiming TASK-7. Its copy is finished, so a read that picked a winner would
-		// call the dependent ready.
+		await core.filesystem.saveTask({
+			id: "task-7",
+			title: "Contested identity",
+			status: "Done",
+			assignee: [],
+			labels: [],
+			dependencies: [],
+			createdDate,
+			rawContent: "",
+		});
+		await core.filesystem.saveTask({
+			id: "task-8",
+			title: "Waits on the contested identity",
+			status: "To Do",
+			assignee: [],
+			labels: [],
+			dependencies: ["task-7"],
+			createdDate,
+			rawContent: "",
+		});
+
 		const contested = join(testDir, "backlog", "tasks", "task-7 - Contested-identity.md");
 		await writeFile(join(testDir, "backlog", "tasks", "task-07 - Contested-copy.md"), await readFile(contested));
 
@@ -243,12 +223,6 @@ describe("readiness agreement across surfaces", () => {
 	});
 });
 
-/**
- * Two files can claim one task ID, which is a repairable state the product supports rather than an
- * impossible one. The readiness a result publishes therefore has to be the verdict derived for that
- * result's own record: joining verdicts back by ID lets one claimant's answer stand in for the
- * other's, and the fail-open direction of that is a task reported ready because its namesake is.
- */
 describe("search JSON readiness for a contested identity", () => {
 	it("keeps each claimant's own verdict", () => {
 		const createdDate = new Date().toISOString().slice(0, 10);
@@ -271,7 +245,7 @@ describe("search JSON readiness for a contested identity", () => {
 			archivedTasks: [],
 			statuses: ["To Do", "In Progress", "Done"],
 		});
-		// The two claimants genuinely differ: one waits on unfinished work, the other on nothing.
+
 		expect(rows.map((row) => row.isReady)).toEqual([false, true]);
 
 		const payload = searchJson(

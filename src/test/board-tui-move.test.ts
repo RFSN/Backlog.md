@@ -76,9 +76,9 @@ beforeEach(async () => {
 	TEST_DIR = await mkdtemp(join(tmpdir(), "board-tui-move-"));
 	core = new Core(TEST_DIR);
 	await initializeTestProject(core, "Board Batch Move");
-	await core.createTask(createTask("TASK-1", "To Do", 1000), false);
-	await core.createTask(createTask("TASK-2", "To Do", 2000), false);
-	await core.createTask(createTask("TASK-3", "To Do", 3000), false);
+	await core.filesystem.saveTask(createTask("TASK-1", "To Do", 1000));
+	await core.filesystem.saveTask(createTask("TASK-2", "To Do", 2000));
+	await core.filesystem.saveTask(createTask("TASK-3", "To Do", 3000));
 });
 
 afterEach(async () => {

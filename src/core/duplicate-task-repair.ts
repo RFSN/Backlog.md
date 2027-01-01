@@ -2,7 +2,7 @@ import { link, lstat, mkdtemp, rename, rmdir, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Task } from "../types/index.ts";
 import { type DuplicateGroup, detectDuplicateTaskIds } from "../utils/duplicate-detection.ts";
-import { escapeRegex, generateNextId, generateNextSubtaskId, idForFilename } from "../utils/prefix-config.ts";
+import { escapeRegex, idForFilename } from "../utils/prefix-config.ts";
 import { canonicalTaskId, isNumericTaskId } from "../utils/task-id.ts";
 import type { Core } from "./backlog.ts";
 import type { TaskCorpusSnapshot } from "./content-store.ts";
@@ -103,7 +103,7 @@ export async function findLocalDuplicateTaskIds(core: Core, snapshot?: TaskCorpu
 
 function logicalBranchTaskPath(path: string, id: string): string {
 	const filename = basename(path).toLowerCase();
-	const separatorIndex = filename.indexOf(" - ");
+	const separatorIndex = filename.includes(" - ") ? filename.indexOf(" - ") : filename.lastIndexOf(".md");
 	if (separatorIndex < 0) return filename;
 	return `${canonicalTaskId(id).toLowerCase()}${filename.slice(separatorIndex)}`;
 }
@@ -229,29 +229,12 @@ function validateGroupParent(group: DuplicateGroup): { parentId?: string; blocke
 	return { parentId, blockedReasons };
 }
 
-async function allocateRepairId(
-	_core: Core,
-	parentId: string | undefined,
-	existingIds: string[],
-	plannedIds: string[],
-	taskPrefix: string,
-	zeroPaddedIds?: number,
-): Promise<string> {
-	const occupiedIds = [...existingIds, ...plannedIds];
-	const nextId = parentId
-		? generateNextSubtaskId(occupiedIds, canonicalTaskId(parentId), taskPrefix, zeroPaddedIds)
-		: generateNextId(occupiedIds, taskPrefix, zeroPaddedIds);
-	if (occupiedIds.some((occupiedId) => canonicalTaskId(occupiedId) === canonicalTaskId(nextId))) {
-		throw new Error(`Could not allocate an unused repair ID after ${nextId}.`);
-	}
-	return nextId;
-}
-
 function buildTargetPath(sourcePath: string, oldId: string, newId: string): string | null {
 	const filename = basename(sourcePath);
-	const separatorIndex = filename.indexOf(" - ");
+	const separatorIndex = filename.includes(" - ") ? filename.indexOf(" - ") : filename.lastIndexOf(".md");
 	if (separatorIndex < 0 || canonicalTaskId(filename.slice(0, separatorIndex)) !== canonicalTaskId(oldId)) return null;
-	return join(dirname(sourcePath), `${idForFilename(newId)}${filename.slice(separatorIndex)}`)
+	const suffix = filename.slice(separatorIndex);
+	return join(dirname(sourcePath), `${suffix === ".md" ? newId : idForFilename(newId)}${suffix}`)
 		.split(sep)
 		.join("/");
 }
@@ -344,7 +327,7 @@ async function findReferenceReviews(core: Core, groupIds: string[]): Promise<Dup
 
 	const reviews: DuplicateReferenceReview[] = [];
 	const failures: string[] = [];
-	const numericTokenPattern = /\b[A-Za-z]+-\d+(?:\.\d+)*\b/g;
+	const numericTokenPattern = /\b(?:[Mm]\d+|[A-Za-z]+)-\d+(?:\.\d+)*\b/g;
 	for (const file of files.sort((left, right) => left.localeCompare(right))) {
 		const projectPath = normalizeRelativePath(core.filesystem.rootDir, join(core.filesystem.backlogDir, file));
 		let content: string;
@@ -411,14 +394,16 @@ export async function previewDuplicateTaskIdRepair(
 				blockedReasons.push(`${group.id}: ${task.title} has no local file path.`);
 				continue;
 			}
-			const nextId = await allocateRepairId(
-				core,
-				parentValidation.parentId,
-				existingIds,
-				plannedIds,
-				config?.prefixes?.task ?? "task",
-				config?.zeroPaddedIds,
-			);
+			let nextId: string;
+			try {
+				const identity = await core.allocateTaskIdentity(task, [...existingIds, ...plannedIds]);
+				if (identity.milestone !== task.milestone || identity.parentTaskId !== parentValidation.parentId)
+					throw new Error("请先核对里程碑编号和父任务。");
+				nextId = identity.id;
+			} catch (error) {
+				blockedReasons.push(`${task.filePath}: ${String(error)}`);
+				continue;
+			}
 			const targetPath = buildTargetPath(task.filePath, task.id, nextId);
 			if (!targetPath) {
 				blockedReasons.push(`${task.filePath}: filename and frontmatter ID do not identify the same task.`);

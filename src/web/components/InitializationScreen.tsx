@@ -702,9 +702,9 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 								className="mr-3"
 							/>
 							<div>
-								<span className="text-gray-900 dark:text-gray-100">Zero-padded IDs</span>
+								<span className="text-gray-900 dark:text-gray-100">草稿、文档与决策编号补零</span>
 								<p className="text-xs text-gray-500 dark:text-gray-400">
-									Example: task-001 instead of task-1
+									正式任务序号至少三位。
 								</p>
 							</div>
 						</label>
@@ -729,10 +729,9 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 							</div>
 						)}
 
-						{/* Task Prefix */}
 						<div className="mt-4">
 							<label className="block text-sm text-gray-700 dark:text-gray-300 mb-1">
-								Task prefix
+								历史任务识别前缀
 							</label>
 							<input
 								type="text"
@@ -747,8 +746,7 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 								className="w-32 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg text-gray-900 dark:text-gray-100 bg-white dark:bg-gray-700"
 							/>
 							<p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-								Letters only; draft, doc, and decision are reserved. Cannot be changed later. Examples: JIRA,
-								BUG, ISSUE
+								仅用于识别旧编号，初始化后只读。新任务按里程碑分号。
 							</p>
 						</div>
 					</div>
@@ -871,7 +869,7 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 				</div>
 				{showAdvancedConfig && advancedConfig.taskPrefix && (
 					<div className="flex justify-between">
-						<span className="text-gray-600 dark:text-gray-400">Task Prefix:</span>
+						<span className="text-gray-600 dark:text-gray-400">历史任务识别前缀</span>
 						<span className="font-medium text-gray-900 dark:text-gray-100">
 							{advancedConfig.taskPrefix.toUpperCase()}
 						</span>

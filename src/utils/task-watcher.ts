@@ -217,7 +217,7 @@ export function watchTasks(
 		const rawFilename: unknown = filename;
 		const fileName =
 			typeof rawFilename === "string" ? rawFilename : rawFilename != null ? String(rawFilename) : undefined;
-		const [taskId] = fileName ? basename(fileName).split(" ") : [];
+		const taskId = fileName ? extractTaskIdFromFilename(basename(fileName)) : null;
 		if (!fileName || !taskId || !hasAnyPrefix(taskId) || !fileName.endsWith(".md")) {
 			scheduleDirectoryReconciliation();
 			return;

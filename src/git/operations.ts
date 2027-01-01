@@ -1,4 +1,5 @@
-import { lstat, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstatSync, renameSync, unlinkSync } from "node:fs";
+import { copyFile, lstat, mkdtemp, mkdtempDisposable, open, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { $ } from "bun";
@@ -470,25 +471,44 @@ export class GitOperations {
 		if (!context || !(await this.isRepository(context.repoRoot))) {
 			return false;
 		}
-		const currentEntries = await this.getIndexEntries(filePath);
-		if (!indexEntriesEqual(currentEntries, expectedEntries)) {
-			return false;
-		}
-		if (indexEntriesEqual(currentEntries, restoreEntries)) {
-			return true;
-		}
-
-		const objectIdLength = expectedEntries[0]?.objectId.length ?? restoreEntries[0]?.objectId.length ?? 40;
-		const zeroObjectId = "0".repeat(objectIdLength);
-		const records = [`0 ${zeroObjectId}\t${context.relativePath}\0`];
-		for (const entry of restoreEntries) {
-			records.push(`${entry.mode} ${entry.objectId} ${entry.stage}\t${context.relativePath}\0`);
-		}
-		await this.execGit(["update-index", "-z", "--index-info"], {
+		const { stdout } = await this.execGit(["rev-parse", "--path-format=absolute", "--git-path", "index"], {
 			cwd: context.repoRoot,
-			input: records.join(""),
+			readOnly: true,
 		});
-		return true;
+		const indexPath = stdout.replace(/\n$/, "");
+		if (!isAbsolute(indexPath) || indexPath.includes("\n")) return false;
+		const lockPath = `${indexPath}.lock`;
+		await using lock = await open(lockPath, "wx");
+		const identity = await lock.stat({ bigint: true });
+		const ownsLock = () => {
+			const current = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+			return current?.dev === identity.dev && current.ino === identity.ino;
+		};
+		try {
+			const currentEntries = await this.getIndexEntries(filePath);
+			if (!ownsLock() || !indexEntriesEqual(currentEntries, expectedEntries)) return false;
+			if (indexEntriesEqual(currentEntries, restoreEntries)) return true;
+
+			await using directory = await mkdtempDisposable(join(dirname(indexPath), "backlog-index-"));
+			const pendingIndex = join(directory.path, "index");
+			if (lstatSync(indexPath, { throwIfNoEntry: false })) await copyFile(indexPath, pendingIndex);
+			const objectIdLength = expectedEntries[0]?.objectId.length ?? restoreEntries[0]?.objectId.length ?? 40;
+			const zeroObjectId = "0".repeat(objectIdLength);
+			const records = [`0 ${zeroObjectId}\t${context.relativePath}\0`];
+			for (const entry of restoreEntries) {
+				records.push(`${entry.mode} ${entry.objectId} ${entry.stage}\t${context.relativePath}\0`);
+			}
+			await this.execGit(["update-index", "-z", "--index-info"], {
+				cwd: context.repoRoot,
+				env: { GIT_INDEX_FILE: pendingIndex },
+				input: records.join(""),
+			});
+			if (!ownsLock()) return false;
+			renameSync(pendingIndex, indexPath);
+			return true;
+		} finally {
+			if (ownsLock()) unlinkSync(lockPath);
+		}
 	}
 
 	async retryGitOperation<T>(operation: () => Promise<T>, operationName: string, maxRetries = 3): Promise<T> {
@@ -543,6 +563,89 @@ export class GitOperations {
 
 	async getRepositoryRoot(cwd = this.projectRoot): Promise<string | null> {
 		return await this.resolveRepoRoot(cwd);
+	}
+
+	async allocationRepository() {
+		if (this.config?.filesystemOnly) return null;
+		const { stdout, stderr } = await this.execGit(
+			["rev-parse", "--show-toplevel", "--git-common-dir", "--show-prefix"],
+			{
+				readOnly: true,
+				env: { LC_ALL: "C" },
+				acceptedExitCodes: [0, 128],
+			},
+		);
+		if (!stdout && stderr.includes("not a git repository")) {
+			try {
+				await lstat(join(this.projectRoot, ".git"));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw error;
+			}
+			throw new Error(stderr);
+		}
+		const [root, common, projectPrefix, extra] = stdout.replace(/\n$/, "").split("\n");
+		if (!root || !common || projectPrefix === undefined || extra !== undefined)
+			throw new Error(stderr || "无法确定 Git 仓库及共享锁目录。");
+		return { root, common: resolve(root, projectPrefix, common), projectPrefix };
+	}
+
+	async allocationSources(paths: string[]) {
+		const read = { readOnly: true, env: { GIT_NO_LAZY_FETCH: "1", GIT_LITERAL_PATHSPECS: "1" } };
+		const [worktrees, refs] = await Promise.all([
+			this.execGit(["worktree", "list", "--porcelain", "-z"], read),
+			this.execGit(["for-each-ref", "--format=%(objectname)%09%(symref)", "refs/heads", "refs/remotes"], read),
+		]);
+		if (refs.stderr || worktrees.stderr) throw new Error(refs.stderr || worktrees.stderr);
+		const roots = worktrees.stdout
+			.split("\0")
+			.filter((line) => line.startsWith("worktree "))
+			.map((line) => line.slice(9));
+		if (!roots.length) throw new Error("Git 工作树列表为空。");
+		const tips = new Set(
+			refs.stdout
+				.split("\n")
+				.filter((line) => line.endsWith("\t"))
+				.map((line) => line.slice(0, -1)),
+		);
+		const blobs = new Map<string, Set<string>>();
+		for (const tip of tips) {
+			const { stdout } = await this.execGit(["ls-tree", "-rz", tip, "--", ...paths], read);
+			for (const entry of stdout.split("\0")) {
+				if (!entry.endsWith(".md")) continue;
+				const tab = entry.indexOf("\t");
+				const hash = entry.slice(0, tab).split(" ")[2];
+				if (!hash) throw new Error("无法读取 Git 文件标识。");
+				const names = blobs.get(hash) ?? new Set<string>();
+				names.add(entry.slice(tab + 1));
+				blobs.set(hash, names);
+			}
+		}
+		return { roots, blobs };
+	}
+
+	async *allocationContents(blobs: Map<string, Set<string>>) {
+		const hashes = [...blobs.keys()];
+		const batchSize = 60;
+		for (let offset = 0; offset < hashes.length; offset += batchSize) {
+			const group = hashes.slice(offset, offset + batchSize);
+			const { stdout } = await this.execGit(["cat-file", "--batch"], {
+				readOnly: true,
+				input: `${group.join("\n")}\n`,
+				env: { GIT_NO_LAZY_FETCH: "1" },
+			});
+			const buffer = Buffer.from(stdout);
+			let cursor = 0;
+			for (const hash of group) {
+				const end = buffer.indexOf(10, cursor);
+				const [actual, type, size] = buffer.toString("utf8", cursor, end).split(" ");
+				const limit = end + 1 + Number(size);
+				if (actual !== hash || type !== "blob" || buffer[limit] !== 10) throw new Error(`无法读取 Git 对象 ${hash}。`);
+				const content = buffer.toString("utf8", end + 1, limit);
+				for (const path of blobs.get(hash) ?? []) yield { path, content };
+				cursor = limit + 1;
+			}
+		}
 	}
 
 	async listWorktreePaths(): Promise<string[]> {

@@ -1,3 +1,4 @@
+import { parseMilestoneTaskId } from "./prefix-config.ts";
 import { getPriorityRank } from "./priority-config.ts";
 
 /**
@@ -6,7 +7,8 @@ import { getPriorityRank } from "./priority-config.ts";
  * Works with any prefix pattern (task-, draft-, JIRA-, etc.)
  */
 export function parseTaskId(taskId: string): number[] {
-	// Remove any prefix pattern (letters followed by dash) - handles task-, draft-, JIRA-, etc.
+	const scoped = parseMilestoneTaskId(taskId);
+	if (scoped) return [Number(scoped.prefix.slice(1)), ...scoped.body.split(".").map(Number)];
 	const numericPart = taskId.replace(/^[a-zA-Z]+-/i, "");
 
 	// Try to extract numeric parts from the ID
@@ -23,7 +25,7 @@ export function parseTaskId(taskId: string): number[] {
 	}
 
 	// Otherwise, try to extract trailing number (e.g., "draft2" -> 2)
-	const trailingNumberMatch = numericPart.match(/(\d+)$/);
+	const trailingNumberMatch = numericPart.match(/(?:^|\D)(\d+)$/);
 	if (trailingNumberMatch) {
 		const [, num] = trailingNumberMatch;
 		return [Number.parseInt(num ?? "0", 10)];
@@ -64,6 +66,9 @@ export function compareTaskIds(a: string, b: string): number {
 }
 
 function isAncestorTaskId(parentId: string, childId: string): boolean {
+	const parent = parseMilestoneTaskId(parentId);
+	const child = parseMilestoneTaskId(childId);
+	if (parent || child) return Boolean(parent && child?.id.startsWith(`${parent.id}.`));
 	const parentParts = parseTaskId(parentId);
 	const childParts = parseTaskId(childId);
 

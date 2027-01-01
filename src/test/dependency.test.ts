@@ -14,11 +14,11 @@ describe("Task Dependencies", () => {
 	beforeEach(async () => {
 		tempDir = mkdtempSync(join(tmpdir(), "backlog-dependency-test-"));
 
-		// Initialize git repository first using the same pattern as other tests
 		await $`git init -b main`.cwd(tempDir).quiet();
 
 		core = new Core(tempDir);
 		await initializeTestProject(core, "test-project");
+		await core.filesystem.createMilestone("依赖测试");
 	});
 
 	afterEach(() => {
@@ -26,9 +26,9 @@ describe("Task Dependencies", () => {
 	});
 
 	test("should create task with dependencies", async () => {
-		// Create base tasks first
 		const task1: Task = {
-			id: "task-1",
+			id: "M0-001",
+			milestone: "m-0",
 			title: "Base Task 1",
 			status: "To Do",
 			assignee: [],
@@ -39,7 +39,8 @@ describe("Task Dependencies", () => {
 		};
 
 		const task2: Task = {
-			id: "task-2",
+			id: "M0-002",
+			milestone: "m-0",
 			title: "Base Task 2",
 			status: "To Do",
 			assignee: [],
@@ -52,28 +53,26 @@ describe("Task Dependencies", () => {
 		await core.createTask(task1, false);
 		await core.createTask(task2, false);
 
-		// Create task with dependencies
 		const dependentTask: Task = {
-			id: "task-3",
+			id: "M0-003",
+			milestone: "m-0",
 			title: "Dependent Task",
 			status: "To Do",
 			assignee: [],
 			createdDate: "2024-01-01",
 			labels: [],
-			dependencies: ["task-1", "task-2"],
+			dependencies: ["m0-001", "m0-002"],
 			description: "Task that depends on others",
 		};
 
 		await core.createTask(dependentTask, false);
 
-		// Verify the task was created with dependencies
-		const savedTask = await core.filesystem.loadTask("task-3");
+		const savedTask = await core.filesystem.loadTask("M0-003");
 		expect(savedTask).not.toBeNull();
-		expect(savedTask?.dependencies).toEqual(["task-1", "task-2"]);
+		expect(savedTask?.dependencies).toEqual(["M0-001", "M0-002"]);
 	});
 
 	test("should update task dependencies", async () => {
-		// Create base tasks
 		const task1: Task = {
 			id: "task-1",
 			title: "Base Task 1",
@@ -107,78 +106,61 @@ describe("Task Dependencies", () => {
 			description: "Task without dependencies initially",
 		};
 
-		await core.createTask(task1, false);
-		await core.createTask(task2, false);
-		await core.createTask(task3, false);
+		await core.filesystem.saveTask(task1);
+		await core.filesystem.saveTask(task2);
+		await core.filesystem.saveTask(task3);
 
-		// Update task to add dependencies
 		await core.updateTaskFromInput(task3.id, { dependencies: ["task-1", "task-2"] }, false);
 
-		// Verify the dependencies were updated
 		const savedTask = await core.filesystem.loadTask("task-3");
 		expect(savedTask).not.toBeNull();
 		expect(savedTask?.dependencies).toEqual(["TASK-1", "TASK-2"]);
 	});
 
-	test("should handle tasks with dependencies in drafts", async () => {
-		// Create a draft task
-		const draftTask: Task = {
-			id: "task-1",
-			title: "Draft Task",
-			status: "Draft",
-			assignee: [],
-			createdDate: "2024-01-01",
-			labels: [],
-			dependencies: [],
-			description: "Draft task",
-		};
-
-		await core.createTaskFromInput(
-			{
-				title: draftTask.title,
-				status: "Draft",
-				description: draftTask.description,
-				dependencies: draftTask.dependencies,
-			},
+	test("正式创建拒绝草稿前置，晋升后可依赖正式编号", async () => {
+		const { task: draft } = await core.createTaskFromInput(
+			{ title: "Draft Task", status: "Draft", dependencies: [] },
 			false,
 		);
-
-		// Create task that depends on draft
-		const task2: Task = {
-			id: "task-2",
+		const dependent: Task = {
+			id: "M0-001",
+			milestone: "m-0",
 			title: "Task depending on draft",
 			status: "To Do",
 			assignee: [],
 			createdDate: "2024-01-01",
 			labels: [],
-			dependencies: ["task-1"], // Depends on draft task
-			description: "Task depending on draft",
+			dependencies: [draft.id],
 		};
-
-		await core.createTask(task2, false);
-
-		// Verify the task was created with dependency on draft
-		const savedTask = await core.filesystem.loadTask("task-2");
+		await expect(core.createTask(dependent, false)).rejects.toThrow(
+			`前置任务 ${draft.id} 未完成、不存在或编号不唯一，请核对完整编号。`,
+		);
+		expect(await core.filesystem.listTasks()).toHaveLength(0);
+		expect(await core.filesystem.loadDraft(draft.id)).not.toBeNull();
+		await core.editTaskOrDraft(draft.id, { status: "To Do", milestone: "m-0", dependencies: [] });
+		await core.createTask({ ...dependent, id: "M0-002", dependencies: ["M0-001"] }, false);
+		const savedTask = await core.filesystem.loadTask("M0-002");
 		expect(savedTask).not.toBeNull();
-		expect(savedTask?.dependencies).toEqual(["task-1"]);
+		expect(savedTask?.dependencies).toEqual(["M0-001"]);
 	});
 
 	test("should serialize and deserialize dependencies correctly", async () => {
 		const task: Task = {
-			id: "task-1",
+			id: "M0-004",
+			milestone: "m-0",
 			title: "Task with multiple dependencies",
 			status: "In Progress",
 			assignee: ["@developer"],
 			createdDate: "2024-01-01",
 			labels: ["feature", "backend"],
-			dependencies: ["task-2", "task-3", "task-4"],
+			dependencies: ["M0-001", "M0-002", "M0-003"],
 			description: "Task with various metadata and dependencies",
 		};
 
-		// Create dependency tasks first
-		for (let i = 2; i <= 4; i++) {
+		for (let i = 1; i <= 3; i++) {
 			const depTask: Task = {
-				id: `task-${i}`,
+				id: `M0-00${i}`,
+				milestone: "m-0",
 				title: `Dependency Task ${i}`,
 				status: "To Do",
 				assignee: [],
@@ -190,22 +172,25 @@ describe("Task Dependencies", () => {
 			await core.createTask(depTask, false);
 		}
 
+		await expect(core.createTask(task, false)).rejects.toThrow("M0-004 Blocked by M0-001, M0-002, M0-003");
+		expect(await core.filesystem.loadTask("M0-004")).toBeNull();
+		for (const id of task.dependencies) await core.updateTaskFromInput(id, { status: "Done" }, false);
 		await core.createTask(task, false);
 
-		// Load the task back and verify all fields
-		const loadedTask = await core.filesystem.loadTask("task-1");
+		const loadedTask = await core.filesystem.loadTask("M0-004");
 		expect(loadedTask).not.toBeNull();
-		expect(loadedTask?.id).toBe("TASK-1");
+		expect(loadedTask?.id).toBe("M0-004");
 		expect(loadedTask?.title).toBe("Task with multiple dependencies");
 		expect(loadedTask?.status).toBe("In Progress");
 		expect(loadedTask?.assignee).toEqual(["@developer"]);
 		expect(loadedTask?.labels).toEqual(["feature", "backend"]);
-		expect(loadedTask?.dependencies).toEqual(["task-2", "task-3", "task-4"]);
+		expect(loadedTask?.dependencies).toEqual(["M0-001", "M0-002", "M0-003"]);
 	});
 
 	test("should handle empty dependencies array", async () => {
 		const task: Task = {
-			id: "task-1",
+			id: "M0-001",
+			milestone: "m-0",
 			title: "Task without dependencies",
 			status: "To Do",
 			assignee: [],
@@ -217,7 +202,7 @@ describe("Task Dependencies", () => {
 
 		await core.createTask(task, false);
 
-		const loadedTask = await core.filesystem.loadTask("task-1");
+		const loadedTask = await core.filesystem.loadTask("M0-001");
 		expect(loadedTask).not.toBeNull();
 		expect(loadedTask?.dependencies).toEqual([]);
 	});
@@ -268,10 +253,10 @@ describe("Task Dependencies", () => {
 			description: "The parent relationship is kept as well",
 		};
 
-		await core.createTask(archivedTarget, false);
-		await core.createTask(activeDependent, false);
-		await core.createTask(archivedDependent, false);
-		await core.createTask(childTask, false);
+		await core.filesystem.saveTask(archivedTarget);
+		await core.filesystem.saveTask(activeDependent);
+		await core.filesystem.saveTask(archivedDependent);
+		await core.filesystem.saveTask(childTask);
 		await core.archiveTask("task-3", false);
 
 		expect(await core.archiveTask("task-1", false)).toBe(true);
@@ -296,13 +281,23 @@ describe("Task Dependencies", () => {
 		config.prefixes = { task: "back" };
 		await core.filesystem.saveConfig(config);
 
-		const { task: archiveTarget } = await core.createTaskFromInput({
+		const archiveTarget: Task = {
+			id: "BACK-1",
 			title: "Custom prefix target",
-		});
-		const { task: dependentTask } = await core.createTaskFromInput({
+			status: "To Do",
+			createdDate: "2024-01-01",
+			labels: [],
+			assignee: [],
+			dependencies: [],
+		};
+		const dependentTask = {
+			...archiveTarget,
+			id: "BACK-2",
 			title: "Custom prefix dependent",
 			dependencies: [archiveTarget.id],
-		});
+		};
+		await core.filesystem.saveTask(archiveTarget);
+		await core.filesystem.saveTask(dependentTask);
 
 		expect(await core.archiveTask("1", false)).toBe(true);
 
@@ -311,11 +306,21 @@ describe("Task Dependencies", () => {
 	});
 
 	test("accepts an archived task as a dependency at create and edit time", async () => {
-		const { task: predecessor } = await core.createTaskFromInput({ title: "Archived predecessor", status: "Done" });
-		const { task: edited } = await core.createTaskFromInput({ title: "Edited after archive" });
+		const { task: predecessor } = await core.createTaskFromInput({
+			milestone: "m-0",
+			dependencies: [],
+			title: "Archived predecessor",
+			status: "Done",
+		});
+		const { task: edited } = await core.createTaskFromInput({
+			milestone: "m-0",
+			dependencies: [],
+			title: "Edited after archive",
+		});
 		expect(await core.archiveTask(predecessor.id, false)).toBe(true);
 
 		const { task: created } = await core.createTaskFromInput({
+			milestone: "m-0",
 			title: "Created after archive",
 			dependencies: [predecessor.id],
 		});
@@ -326,48 +331,71 @@ describe("Task Dependencies", () => {
 	});
 
 	test("re-editing the dependency list of a task whose predecessor completed keeps working", async () => {
-		const { task: predecessor } = await core.createTaskFromInput({ title: "Predecessor", status: "Done" });
-		const { task: other } = await core.createTaskFromInput({ title: "Other target" });
+		const { task: predecessor } = await core.createTaskFromInput({
+			milestone: "m-0",
+			dependencies: [],
+			title: "Predecessor",
+			status: "Done",
+		});
+		const { task: other } = await core.createTaskFromInput({
+			milestone: "m-0",
+			dependencies: [],
+			title: "Other target",
+		});
 		const { task: dependent } = await core.createTaskFromInput({
+			milestone: "m-0",
 			title: "Dependent",
 			dependencies: [predecessor.id],
 		});
 
 		expect(await core.archiveTask(predecessor.id, false)).toBe(true);
 
-		// --depends-on replaces the whole list, so the existing completed entry must revalidate too.
 		await core.updateTaskFromInput(dependent.id, { dependencies: [predecessor.id, other.id] }, false);
 		expect((await core.filesystem.loadTask(dependent.id))?.dependencies).toEqual([predecessor.id, other.id]);
 	});
 
-	test("still accepts drafts and rejects unknown dependency IDs", async () => {
-		const { task: draft } = await core.createTaskFromInput({ title: "Draft target", status: "Draft" }, false);
-		const { task } = await core.createTaskFromInput({ title: "Dependent task" });
-
-		await core.updateTaskFromInput(task.id, { dependencies: [draft.id] }, false);
-		expect((await core.filesystem.loadTask(task.id))?.dependencies).toEqual([draft.id]);
-
-		await expect(core.updateTaskFromInput(task.id, { dependencies: ["task-999"] }, false)).rejects.toThrow(
-			"The following dependencies do not exist: task-999",
+	test("正式编辑拒绝草稿和未知编号，保留原依赖", async () => {
+		const { task: draft } = await core.createTaskFromInput(
+			{ title: "Draft target", status: "Draft", dependencies: [] },
+			false,
 		);
+		const { task } = await core.createTaskFromInput({ title: "Dependent task", milestone: "m-0", dependencies: [] });
+		const before = await core.filesystem.loadTask(task.id);
+		for (const id of [draft.id, "task-999"]) {
+			await expect(core.updateTaskFromInput(task.id, { dependencies: [id] }, false)).rejects.toThrow(
+				`前置任务 ${id.toUpperCase()} 未完成、不存在或编号不唯一，请核对完整编号。`,
+			);
+			expect(await core.filesystem.loadTask(task.id)).toEqual(before);
+		}
+		await core.editTaskOrDraft(draft.id, { status: "To Do", milestone: "m-0", dependencies: [] });
+		await core.updateTaskFromInput(task.id, { dependencies: ["M0-002"] }, false);
+		expect((await core.filesystem.loadTask(task.id))?.dependencies).toEqual(["M0-002"]);
 	});
 
 	test("fails closed when a completed task and an active file claim the same identity", async () => {
-		const { task: predecessor } = await core.createTaskFromInput({ title: "Predecessor", status: "Done" });
-		const { task: dependent } = await core.createTaskFromInput({ title: "Dependent" });
+		const { task: predecessor } = await core.createTaskFromInput({
+			milestone: "m-0",
+			dependencies: [],
+			title: "Predecessor",
+			status: "Done",
+		});
+		const { task: dependent } = await core.createTaskFromInput({
+			milestone: "m-0",
+			dependencies: [],
+			title: "Dependent",
+		});
 		expect(await core.archiveTask(predecessor.id, false)).toBe(true);
 
-		// Recreate the completed task's file in the active tasks directory so two files claim its ID.
 		const completed = (await core.filesystem.listArchivedTasks()).find((task) => task.id === predecessor.id);
 		expect(completed?.filePath).toBeDefined();
 		if (!completed?.filePath) return;
-		const duplicatePath = join(core.filesystem.tasksDir, "task-1 - Duplicate.md");
+		const duplicatePath = join(core.filesystem.tasksDir, `${predecessor.id} - Duplicate.md`);
 		await Bun.write(duplicatePath, await Bun.file(completed.filePath).text());
 
 		await expect(core.updateTaskFromInput(dependent.id, { dependencies: [predecessor.id] }, false)).rejects.toThrow(
-			/ambiguous/,
+			`前置任务 ${predecessor.id} 未完成、不存在或编号不唯一，请核对完整编号。`,
 		);
-		expect((await core.filesystem.loadTask(dependent.id))?.dependencies ?? []).toEqual([]);
+		expect((await core.filesystem.loadTask(dependent.id))?.dependencies).toEqual([]);
 	});
 
 	test("should not sanitize draft dependencies when archiving", async () => {
@@ -393,7 +421,7 @@ describe("Task Dependencies", () => {
 			description: "Draft should not be sanitized by archive cleanup",
 		};
 
-		await core.createTask(archiveTarget, false);
+		await core.filesystem.saveTask(archiveTarget);
 		await core.createTaskFromInput(
 			{
 				title: draftTask.title,
@@ -421,6 +449,7 @@ describe("Self-referential and cyclic dependencies", () => {
 		await $`git init -b main`.cwd(tempDir).quiet();
 		core = new Core(tempDir);
 		await initializeTestProject(core, "test-project");
+		await core.filesystem.createMilestone("依赖测试");
 	});
 
 	afterEach(() => {
@@ -428,7 +457,16 @@ describe("Self-referential and cyclic dependencies", () => {
 	});
 
 	test("rejects a task depending on itself, in its own spelling and in alias forms", async () => {
-		const { task } = await core.createTaskFromInput({ title: "Self" });
+		const task: Task = {
+			id: "TASK-1",
+			title: "Self",
+			status: "To Do",
+			createdDate: "2024-01-01",
+			labels: [],
+			assignee: [],
+			dependencies: [],
+		};
+		await core.filesystem.saveTask(task);
 		const match = task.id.match(/^(.+)-0*(\d+)$/);
 		expect(match).not.toBeNull();
 		if (!match) return;
@@ -442,50 +480,57 @@ describe("Self-referential and cyclic dependencies", () => {
 				"cannot depend on itself",
 			);
 		}
-		expect((await core.filesystem.loadTask(task.id))?.dependencies ?? []).toEqual([]);
+		expect((await core.filesystem.loadTask(task.id))?.dependencies).toEqual([]);
 	});
 
 	test("rejects a dependency that closes a two-task cycle, naming the path", async () => {
-		const { task: first } = await core.createTaskFromInput({ title: "First" });
-		const { task: second } = await core.createTaskFromInput({ title: "Second", dependencies: [first.id] });
+		const { task: first } = await core.createTaskFromInput({ milestone: "m-0", dependencies: [], title: "First" });
+		const { task: second } = await core.createTaskFromInput({
+			milestone: "m-0",
+			title: "Second",
+			dependencies: [first.id],
+		});
 
 		await expect(core.updateTaskFromInput(first.id, { addDependencies: [second.id] }, false)).rejects.toThrow(
 			`These dependencies would create a cycle: ${first.id} -> ${second.id} -> ${first.id}`,
 		);
-		expect((await core.filesystem.loadTask(first.id))?.dependencies ?? []).toEqual([]);
+		expect((await core.filesystem.loadTask(first.id))?.dependencies).toEqual([]);
 	});
 
 	test("rejects a dependency that closes a multi-hop cycle, naming the full path", async () => {
-		const { task: first } = await core.createTaskFromInput({ title: "First" });
-		const { task: second } = await core.createTaskFromInput({ title: "Second", dependencies: [first.id] });
-		const { task: third } = await core.createTaskFromInput({ title: "Third", dependencies: [second.id] });
+		const { task: first } = await core.createTaskFromInput({ milestone: "m-0", dependencies: [], title: "First" });
+		const { task: second } = await core.createTaskFromInput({
+			milestone: "m-0",
+			title: "Second",
+			dependencies: [first.id],
+		});
+		const { task: third } = await core.createTaskFromInput({
+			milestone: "m-0",
+			title: "Third",
+			dependencies: [second.id],
+		});
 
 		await expect(core.updateTaskFromInput(first.id, { dependencies: [third.id] }, false)).rejects.toThrow(
 			`These dependencies would create a cycle: ${first.id} -> ${third.id} -> ${second.id} -> ${first.id}`,
 		);
-		expect((await core.filesystem.loadTask(first.id))?.dependencies ?? []).toEqual([]);
+		expect((await core.filesystem.loadTask(first.id))?.dependencies).toEqual([]);
 	});
 
 	test("rejects a create whose allocated ID would close a cycle through a dangling reference", async () => {
-		// A dangling dependency on the next ID can only be stored out-of-band; materializing that ID
-		// with a dependency pointing back must not store the cycle.
-		await core.createTask(
-			{
-				id: "task-1",
-				title: "Dangling forward reference",
-				status: "To Do",
-				assignee: [],
-				createdDate: "2024-01-01",
-				labels: [],
-				dependencies: ["task-2"],
-			},
-			false,
-		);
+		await core.filesystem.saveTask({
+			id: "task-1",
+			title: "Dangling forward reference",
+			status: "To Do",
+			assignee: [],
+			createdDate: "2024-01-01",
+			labels: [],
+			dependencies: ["M0-001"],
+		});
 
-		await expect(core.createTaskFromInput({ title: "Closes the loop", dependencies: ["task-1"] })).rejects.toThrow(
-			"would create a cycle",
-		);
-		expect(await core.filesystem.loadTask("task-2")).toBeNull();
+		await expect(
+			core.createTaskFromInput({ milestone: "m-0", title: "Closes the loop", dependencies: ["task-1"] }),
+		).rejects.toThrow("would create a cycle: M0-001 -> TASK-1 -> M0-001");
+		expect(await core.filesystem.loadTask("M0-001")).toBeNull();
 	});
 
 	test("repairing a stored cycle by replacing the dependency list succeeds", async () => {
@@ -498,18 +543,21 @@ describe("Self-referential and cyclic dependencies", () => {
 			labels: [],
 			dependencies,
 		});
-		await core.createTask(legacy("task-1", ["task-2"]), false);
-		await core.createTask(legacy("task-2", ["task-1"]), false);
-		const { task: other } = await core.createTaskFromInput({ title: "Clean target" });
+		await core.filesystem.saveTask(legacy("task-1", ["task-2"]));
+		await core.filesystem.saveTask(legacy("task-2", ["task-1"]));
+		const { task: other } = await core.createTaskFromInput({
+			milestone: "m-0",
+			dependencies: [],
+			title: "Clean target",
+		});
 
-		// The stored record's own outgoing edges must not veto the repair that removes them.
 		await core.updateTaskFromInput("task-1", { dependencies: [other.id] }, false);
 		expect((await core.filesystem.loadTask("task-1"))?.dependencies).toEqual([other.id]);
 
-		// A proposed list that is itself cyclic stays rejected.
 		await expect(core.updateTaskFromInput("task-1", { dependencies: ["task-2"] }, false)).rejects.toThrow(
 			"would create a cycle",
 		);
+		expect((await core.filesystem.loadTask("task-1"))?.dependencies).toEqual([other.id]);
 	});
 
 	test("fails closed when a forward path crosses an ambiguous identity", async () => {
@@ -522,11 +570,10 @@ describe("Self-referential and cyclic dependencies", () => {
 			labels: [],
 			dependencies,
 		});
-		await core.createTask(record("task-1", "Root", []), false);
-		await core.createTask(record("task-2", "Middle", ["task-3"]), false);
-		// Two records claim TASK-3 across stores: one completed, one active. The graph refuses to
-		// traverse the contested identity, so the return path behind it must fail the edit closed.
-		await core.createTask({ ...record("task-3", "Contested", ["task-1"]), status: "Done" }, false);
+		await core.filesystem.saveTask(record("task-1", "Root", []));
+		await core.filesystem.saveTask(record("task-2", "Middle", ["task-3"]));
+
+		await core.filesystem.saveTask({ ...record("task-3", "Contested", ["task-1"]), status: "Done" });
 		expect(await core.archiveTask("task-3", false)).toBe(true);
 		const completed = (await core.filesystem.listArchivedTasks()).find((task) => taskIdsEqual(task.id, "task-3"));
 		expect(completed?.filePath).toBeDefined();
@@ -537,49 +584,46 @@ describe("Self-referential and cyclic dependencies", () => {
 		);
 
 		await expect(core.updateTaskFromInput("task-1", { dependencies: ["task-2"] }, false)).rejects.toThrow(
-			"more than one record claims",
+			"前置任务编号不唯一 TASK-3",
 		);
-		expect((await core.filesystem.loadTask("task-1"))?.dependencies ?? []).toEqual([]);
+		expect((await core.filesystem.loadTask("task-1"))?.dependencies).toEqual([]);
 	});
 
 	test("rejects a promotion whose allocated ID would close a cycle through a dangling reference", async () => {
-		await core.createTask(
-			{
-				id: "task-1",
-				title: "Dangling forward reference",
-				status: "To Do",
-				assignee: [],
-				createdDate: "2024-01-01",
-				labels: [],
-				dependencies: ["task-2"],
-			},
-			false,
-		);
+		await core.filesystem.saveTask({
+			id: "task-1",
+			title: "Dangling forward reference",
+			status: "To Do",
+			assignee: [],
+			createdDate: "2024-01-01",
+			labels: [],
+			dependencies: ["M0-001"],
+		});
 		const { task: draft } = await core.createTaskFromInput(
 			{ title: "Promotes into the loop", status: "Draft", dependencies: ["task-1"] },
 			false,
 		);
 
-		await expect(core.editTaskOrDraft(draft.id, { status: "To Do" })).rejects.toThrow("would create a cycle");
+		await expect(
+			core.editTaskOrDraft(draft.id, { status: "To Do", milestone: "m-0", dependencies: ["TASK-1"] }),
+		).rejects.toThrow("would create a cycle: M0-001 -> TASK-1 -> M0-001");
 		expect(await core.filesystem.loadDraft(draft.id)).not.toBeNull();
-		expect(await core.filesystem.loadTask("task-2")).toBeNull();
+		expect(await core.filesystem.loadTask("M0-001")).toBeNull();
 	});
 
 	test("rejects a demotion whose allocated draft ID would close a cycle through a dangling reference", async () => {
 		await core.createTaskFromInput({ title: "Existing draft", status: "Draft" }, false);
-		await core.createTask(
-			{
-				id: "task-1",
-				title: "Dangling draft reference",
-				status: "To Do",
-				assignee: [],
-				createdDate: "2024-01-01",
-				labels: [],
-				dependencies: ["draft-2"],
-			},
-			false,
-		);
+		await core.filesystem.saveTask({
+			id: "task-1",
+			title: "Dangling draft reference",
+			status: "To Do",
+			assignee: [],
+			createdDate: "2024-01-01",
+			labels: [],
+			dependencies: ["draft-2"],
+		});
 		const { task: demotee } = await core.createTaskFromInput({
+			milestone: "m-0",
 			title: "Demotes into the loop",
 			dependencies: ["task-1"],
 		});
@@ -591,18 +635,24 @@ describe("Self-referential and cyclic dependencies", () => {
 		expect(await core.filesystem.loadDraft("draft-2")).toBeNull();
 	});
 
-	test("a bare-number dependency resolves to the existing draft, not the allocated task ID", async () => {
-		const { task: draft } = await core.createTaskFromInput({ title: "Existing draft", status: "Draft" }, false);
-
-		// With no tasks yet, creation allocates task-1; bare 1 must keep naming the record that
-		// already claims it instead of being rejected as a self-dependency on the allocated ID.
-		const { task } = await core.createTaskFromInput({ title: "Depends on the draft", dependencies: ["1"] }, false);
+	test("裸号不能解析为同序号草稿，正式任务须使用完整编号", async () => {
+		const { task: draft } = await core.createTaskFromInput(
+			{ title: "Existing draft", status: "Draft", dependencies: [] },
+			false,
+		);
+		await expect(
+			core.createTaskFromInput({ title: "Depends on the draft", milestone: "m-0", dependencies: ["1"] }, false),
+		).rejects.toThrow("前置任务编号无效「1」，请使用完整编号。");
+		expect(await core.filesystem.listTasks()).toHaveLength(0);
+		expect(await core.filesystem.loadDraft(draft.id)).not.toBeNull();
+		const { task } = await core.createTaskFromInput(
+			{ title: "Draft dependent", status: "Draft", dependencies: [draft.id] },
+			false,
+		);
 		expect(task.dependencies).toEqual([draft.id]);
 	});
 
 	test("rejects a promotion whose dangling reference equals the allocated task ID", async () => {
-		// The reference resolves to nothing, so only the pre-resolution target check can catch it;
-		// writing the record under the allocated ID would store a direct self-dependency.
 		await core.filesystem.saveDraft({
 			id: "draft-1",
 			title: "Dangling reference to the next task ID",
@@ -610,27 +660,26 @@ describe("Self-referential and cyclic dependencies", () => {
 			assignee: [],
 			createdDate: "2024-01-01",
 			labels: [],
-			dependencies: ["task-1"],
+			dependencies: ["M0-001"],
 		});
 
-		await expect(core.editTaskOrDraft("draft-1", { status: "To Do" })).rejects.toThrow("cannot depend on itself");
+		await expect(
+			core.editTaskOrDraft("draft-1", { status: "To Do", milestone: "m-0", dependencies: ["M0-001"] }),
+		).rejects.toThrow("cannot depend on itself");
 		expect(await core.filesystem.loadDraft("draft-1")).not.toBeNull();
-		expect(await core.filesystem.loadTask("task-1")).toBeNull();
+		expect(await core.filesystem.loadTask("M0-001")).toBeNull();
 	});
 
 	test("rejects a demotion whose dangling reference equals the allocated draft ID", async () => {
-		await core.createTask(
-			{
-				id: "task-1",
-				title: "Dangling reference to the next draft ID",
-				status: "To Do",
-				assignee: [],
-				createdDate: "2024-01-01",
-				labels: [],
-				dependencies: ["draft-1"],
-			},
-			false,
-		);
+		await core.filesystem.saveTask({
+			id: "task-1",
+			title: "Dangling reference to the next draft ID",
+			status: "To Do",
+			assignee: [],
+			createdDate: "2024-01-01",
+			labels: [],
+			dependencies: ["draft-1"],
+		});
 
 		await expect(core.updateTaskFromInput("task-1", { status: "Draft" }, false)).rejects.toThrow(
 			"cannot depend on itself",
@@ -639,8 +688,8 @@ describe("Self-referential and cyclic dependencies", () => {
 		expect(await core.filesystem.loadDraft("draft-1")).toBeNull();
 	});
 
-	test("a stored self-dependency does not block adding an unrelated dependency", async () => {
-		const { task: other } = await core.createTaskFromInput({ title: "Other" });
+	test("历史自环阻止追加依赖，替换完整列表可修复", async () => {
+		const { task: other } = await core.createTaskFromInput({ milestone: "m-0", dependencies: [], title: "Other" });
 		const legacy: Task = {
 			id: "task-9",
 			title: "Legacy self-dependent",
@@ -650,9 +699,13 @@ describe("Self-referential and cyclic dependencies", () => {
 			labels: [],
 			dependencies: ["task-9"],
 		};
-		await core.createTask(legacy, false);
-
-		await core.updateTaskFromInput(legacy.id, { addDependencies: [other.id] }, false);
-		expect((await core.filesystem.loadTask(legacy.id))?.dependencies).toEqual(["task-9", other.id]);
+		await core.filesystem.saveTask(legacy);
+		const before = await core.filesystem.loadTask(legacy.id);
+		await expect(core.updateTaskFromInput(legacy.id, { addDependencies: [other.id] }, false)).rejects.toThrow(
+			"Task TASK-9 cannot depend on itself.",
+		);
+		expect(await core.filesystem.loadTask(legacy.id)).toEqual(before);
+		await core.updateTaskFromInput(legacy.id, { dependencies: [other.id] }, false);
+		expect((await core.filesystem.loadTask(legacy.id))?.dependencies).toEqual([other.id]);
 	});
 });

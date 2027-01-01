@@ -244,19 +244,16 @@ describe("CLI Integration", () => {
 
 		it("should print the configured project name in the piped board header", async () => {
 			const core = new Core(TEST_DIR);
-			await core.createTask(
-				{
-					id: "task-1",
-					title: "Todo Task",
-					status: "To Do",
-					assignee: [],
-					createdDate: "2025-06-08",
-					labels: [],
-					dependencies: [],
-					rawContent: "A task in todo",
-				},
-				false,
-			);
+			await core.filesystem.saveTask({
+				id: "task-1",
+				title: "Todo Task",
+				status: "To Do",
+				assignee: [],
+				createdDate: "2025-06-08",
+				labels: [],
+				dependencies: [],
+				rawContent: "A task in todo",
+			});
 
 			// Piping makes stdout a non-TTY, which is the plain-text board fallback.
 			const result = await $`bun ${CLI_PATH} board`.cwd(TEST_DIR).quiet().nothrow();
@@ -268,47 +265,38 @@ describe("CLI Integration", () => {
 			const core = new Core(TEST_DIR);
 
 			// Create test tasks with different statuses
-			await core.createTask(
-				{
-					id: "task-1",
-					title: "Todo Task",
-					status: "To Do",
-					assignee: [],
-					createdDate: "2025-06-08",
-					labels: [],
-					dependencies: [],
-					rawContent: "A task in todo",
-				},
-				false,
-			);
+			await core.filesystem.saveTask({
+				id: "task-1",
+				title: "Todo Task",
+				status: "To Do",
+				assignee: [],
+				createdDate: "2025-06-08",
+				labels: [],
+				dependencies: [],
+				rawContent: "A task in todo",
+			});
 
-			await core.createTask(
-				{
-					id: "task-2",
-					title: "Progress Task",
-					status: "In Progress",
-					assignee: [],
-					createdDate: "2025-06-08",
-					labels: [],
-					dependencies: [],
-					rawContent: "A task in progress",
-				},
-				false,
-			);
+			await core.filesystem.saveTask({
+				id: "task-2",
+				title: "Progress Task",
+				status: "In Progress",
+				assignee: [],
+				createdDate: "2025-06-08",
+				labels: [],
+				dependencies: [],
+				rawContent: "A task in progress",
+			});
 
-			await core.createTask(
-				{
-					id: "task-3",
-					title: "Done Task",
-					status: "Done",
-					assignee: [],
-					createdDate: "2025-06-08",
-					labels: [],
-					dependencies: [],
-					rawContent: "A completed task",
-				},
-				false,
-			);
+			await core.filesystem.saveTask({
+				id: "task-3",
+				title: "Done Task",
+				status: "Done",
+				assignee: [],
+				createdDate: "2025-06-08",
+				labels: [],
+				dependencies: [],
+				rawContent: "A completed task",
+			});
 
 			const tasks = await core.filesystem.listTasks();
 			expect(tasks).toHaveLength(3);
@@ -363,19 +351,16 @@ describe("CLI Integration", () => {
 		it("should support vertical layout option", async () => {
 			const core = new Core(TEST_DIR);
 
-			await core.createTask(
-				{
-					id: "task-1",
-					title: "Todo Task",
-					status: "To Do",
-					assignee: [],
-					createdDate: "2025-06-08",
-					labels: [],
-					dependencies: [],
-					rawContent: "A task in todo",
-				},
-				false,
-			);
+			await core.filesystem.saveTask({
+				id: "task-1",
+				title: "Todo Task",
+				status: "To Do",
+				assignee: [],
+				createdDate: "2025-06-08",
+				labels: [],
+				dependencies: [],
+				rawContent: "A task in todo",
+			});
 
 			const tasks = await core.filesystem.listTasks();
 			const config = await core.filesystem.loadConfig();
@@ -394,19 +379,16 @@ describe("CLI Integration", () => {
 		it("should support --vertical shortcut flag", async () => {
 			const core = new Core(TEST_DIR);
 
-			await core.createTask(
-				{
-					id: "task-1",
-					title: "Shortcut Task",
-					status: "To Do",
-					assignee: [],
-					createdDate: "2025-06-09",
-					labels: [],
-					dependencies: [],
-					rawContent: "Testing vertical shortcut",
-				},
-				false,
-			);
+			await core.filesystem.saveTask({
+				id: "task-1",
+				title: "Shortcut Task",
+				status: "To Do",
+				assignee: [],
+				createdDate: "2025-06-09",
+				labels: [],
+				dependencies: [],
+				rawContent: "Testing vertical shortcut",
+			});
 
 			const tasks = await core.filesystem.listTasks();
 			const config = await core.filesystem.loadConfig();
@@ -437,7 +419,8 @@ describe("CLI Integration", () => {
 				rawContent: "from remote",
 			} as Task;
 
-			await core.createTask(task, true);
+			const path = await core.filesystem.saveTask(task);
+			await core.gitOps.addAndCommitTaskFile(task.id, path, "create");
 
 			// set up remote repository
 			const remoteDir = join(TEST_DIR, "remote.git");
@@ -486,23 +469,22 @@ describe("CLI Integration", () => {
 		it("should default to view when no subcommand is provided", async () => {
 			const core = new Core(TEST_DIR);
 
-			await core.createTask(
-				{
-					id: "task-99",
-					title: "Default Cmd Task",
-					status: "To Do",
-					assignee: [],
-					createdDate: "2025-06-10",
-					labels: [],
-					dependencies: [],
-					rawContent: "test",
-				},
-				false,
-			);
+			await core.filesystem.saveTask({
+				id: "task-99",
+				title: "Default Cmd Task",
+				status: "To Do",
+				assignee: [],
+				createdDate: "2025-06-10",
+				labels: [],
+				dependencies: [],
+				rawContent: "test",
+			});
 
-			const resultDefault = await $`bun ${["src/cli.ts", "board"]}`.cwd(TEST_DIR).quiet().nothrow();
-			const resultView = await $`bun ${["src/cli.ts", "board", "view"]}`.cwd(TEST_DIR).quiet().nothrow();
+			const resultDefault = await $`bun ${[CLI_PATH, "board"]}`.cwd(TEST_DIR).quiet().nothrow();
+			const resultView = await $`bun ${[CLI_PATH, "board", "view"]}`.cwd(TEST_DIR).quiet().nothrow();
 
+			expect(resultDefault.exitCode).toBe(0);
+			expect(resultView.exitCode).toBe(0);
 			expect(resultDefault.stdout.toString()).toBe(resultView.stdout.toString());
 		});
 
@@ -510,19 +492,16 @@ describe("CLI Integration", () => {
 			const core = new Core(TEST_DIR);
 
 			// Create test tasks
-			await core.createTask(
-				{
-					id: "task-1",
-					title: "Export Test Task",
-					status: "To Do",
-					assignee: [],
-					createdDate: "2025-06-09",
-					labels: [],
-					dependencies: [],
-					rawContent: "Testing board export",
-				},
-				false,
-			);
+			await core.filesystem.saveTask({
+				id: "task-1",
+				title: "Export Test Task",
+				status: "To Do",
+				assignee: [],
+				createdDate: "2025-06-09",
+				labels: [],
+				dependencies: [],
+				rawContent: "Testing board export",
+			});
 
 			const { exportKanbanBoardToFile } = await import("../index.ts");
 			const outputPath = join(TEST_DIR, "test-export.md");

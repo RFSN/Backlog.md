@@ -236,7 +236,7 @@ export function hasPrefix(id: string, prefix: string): boolean {
  */
 export function hasAnyPrefix(id: string): boolean {
 	if (!id || typeof id !== "string") return false;
-	return /^[a-zA-Z]+-\S/.test(id.trim());
+	return /^[a-zA-Z]+-\S/.test(id.trim()) || parseMilestoneTaskId(id) !== null;
 }
 
 /**
@@ -253,7 +253,7 @@ export function hasAnyPrefix(id: string): boolean {
  */
 export function stripAnyPrefix(id: string): string {
 	if (!id || typeof id !== "string") return id;
-	return id.trim().replace(/^[a-zA-Z]+-/, "");
+	return parseMilestoneTaskId(id)?.body ?? id.trim().replace(/^[a-zA-Z]+-/, "");
 }
 
 /**
@@ -270,8 +270,33 @@ export function stripAnyPrefix(id: string): string {
  */
 export function extractAnyPrefix(id: string): string | null {
 	if (!id || typeof id !== "string") return null;
+	const scoped = parseMilestoneTaskId(id);
+	if (scoped) return scoped.prefix.toLowerCase();
 	const match = id.trim().match(/^([a-zA-Z]+)-/);
 	return match?.[1] ? match[1].toLowerCase() : null;
+}
+
+export function nextMilestoneTaskId(ids: Iterable<string>, milestone: string, parent?: string): string {
+	const stem = parent ? `${parent}.` : `M${milestone.slice(2)}-`;
+	let max = "0";
+	for (const value of ids) {
+		const parsed = parseMilestoneTaskId(value);
+		if (!parsed?.id.startsWith(stem)) continue;
+		const segment = parsed.id.slice(stem.length).split(".", 1)[0]?.replace(/^0+/, "") ?? "";
+		if (segment.length > max.length || (segment.length === max.length && segment > max)) max = segment;
+	}
+	let end = max.length;
+	while (end && max[end - 1] === "9") end--;
+	const next = (end ? max.slice(0, end - 1) + String(Number(max[end - 1]) + 1) : "1") + "0".repeat(max.length - end);
+	return stem + next.padStart(parent ? 2 : 3, "0");
+}
+
+export function parseMilestoneTaskId(value: string) {
+	const match = /^m(0|[1-9]\d*)-((?:00[1-9]|0[1-9]\d|[1-9]\d{2,})(?:\.0*[1-9]\d*)*)$/i.exec(value.trim());
+	if (!match?.[1] || !match[2]) return null;
+	const body = match[2];
+	const prefix = `M${match[1]}`;
+	return { id: `${prefix}-${body}`, prefix, milestone: `m-${match[1]}`, body };
 }
 
 /**

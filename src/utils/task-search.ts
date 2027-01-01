@@ -17,6 +17,7 @@ import {
 	NO_MILESTONE_FILTER_VALUE,
 } from "./milestone-filter.ts";
 import { matchesModifiedFileFilters, normalizeModifiedFileFilters } from "./modified-files.ts";
+import { parseMilestoneTaskId } from "./prefix-config.ts";
 import { normalizePriorityValue } from "./priority-config.ts";
 import { matchesProjectFilter } from "./project-config.ts";
 import { normalizeStatusSet, statusMatchesSet } from "./status-filter.ts";
@@ -126,6 +127,12 @@ function toLowerList(value: string | string[] | undefined): string[] {
  */
 export function createTaskFilterMatcher(options: TaskFilterOptions, corpus: Task[] = []): (task: Task) => boolean {
 	const checks: Array<(task: Task) => boolean> = [];
+	const query = options.query?.trim();
+	if (query && /^m\d+-/i.test(query)) {
+		checks.push((task) => taskIdsEqual(task.id, query));
+	} else if (query && /^(?:[a-z][a-z0-9]*-)?\d+(?:\.\d+)*$/i.test(query)) {
+		checks.push((task) => !parseMilestoneTaskId(task.id));
+	}
 
 	const wantedStatuses = normalizeStatusSet(options.status);
 	if (wantedStatuses.size > 0) {

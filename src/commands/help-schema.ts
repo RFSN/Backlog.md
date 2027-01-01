@@ -151,26 +151,6 @@ function parseProjectsFromConfig(content: string): string[] | null {
 	return parseArrayFromConfig(content, "projects");
 }
 
-function parseStringValueFromConfig(content: string, keys: string[]): string | null {
-	for (const rawLine of content.split(/\r?\n/)) {
-		const line = rawLine.trim();
-		if (!line || line.startsWith("#")) {
-			continue;
-		}
-		const colonIndex = line.indexOf(":");
-		if (colonIndex === -1) {
-			continue;
-		}
-		const key = line.slice(0, colonIndex).trim();
-		if (!keys.includes(key)) {
-			continue;
-		}
-		const value = stripYamlScalar(line.slice(colonIndex + 1));
-		return value || null;
-	}
-	return null;
-}
-
 function findBacklogConfigPathSync(startDir: string): string | null {
 	let current = startDir;
 	while (current !== dirname(current)) {
@@ -257,20 +237,14 @@ export function getCliProjectValues(): string[] {
 	return [];
 }
 
-export function getCliTaskPrefix(): string {
-	const configPath = findBacklogConfigPathSync(getRuntimeConfigStartDir());
-	if (configPath) {
-		try {
-			return parseStringValueFromConfig(readFileSync(configPath, "utf8"), ["task_prefix", "taskPrefix"]) ?? "task";
-		} catch {
-			return "task";
-		}
-	}
-	return "task";
-}
-
 export function taskIdExample(body: string): string {
-	return `${getCliTaskPrefix().toUpperCase()}-${body}`;
+	return (
+		"M0-" +
+		body
+			.split(".")
+			.map((value, index) => value.padStart(index ? 2 : 3, "0"))
+			.join(".")
+	);
 }
 
 export function renderConfiguredTaskIds(text: string): string {

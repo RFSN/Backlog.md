@@ -2,6 +2,39 @@ import type { Milestone } from "../types/index.ts";
 
 type MilestoneRef = Pick<Milestone, "id" | "title">;
 
+export class TaskMilestoneError extends Error {
+	promotionHint(id: string) {
+		return `${this.message} 请先执行 backlog draft edit ${id} -m m-N，再晋升草稿。`;
+	}
+}
+
+export function requireActiveMilestone(
+	input: string | undefined,
+	active: MilestoneRef[],
+	archived: MilestoneRef[],
+): string {
+	const key = input?.trim().toLowerCase();
+	if (!key) throw new TaskMilestoneError("正式任务缺少活动里程碑，请用 --milestone 指定编号或唯一名称。");
+	const matches = active.filter(
+		(item) => milestoneStorageKey(item.id) === key || milestoneStorageKey(item.title) === key,
+	);
+	const id = matches[0]?.id.toLowerCase();
+	if (
+		!id ||
+		!/^m-(0|[1-9]\d*)$/.test(id) ||
+		matches.length !== 1 ||
+		active.filter((item) => milestoneStorageKey(item.id) === id).length !== 1 ||
+		archived.some(
+			(item) =>
+				milestoneStorageKey(item.id) === id ||
+				milestoneStorageKey(item.id) === key ||
+				milestoneStorageKey(item.title) === key,
+		)
+	)
+		throw new TaskMilestoneError("里程碑不存在、已归档或不唯一，请指定有效的活动里程碑 m-N。");
+	return id;
+}
+
 function milestoneStorageKey(value: string): string {
 	return value.trim().toLowerCase();
 }

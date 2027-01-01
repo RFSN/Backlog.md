@@ -1,9 +1,16 @@
 import type { Task } from "../types/index.ts";
-import { escapeRegex, extractAnyPrefix, normalizeId } from "./prefix-config.ts";
+import { escapeRegex, extractAnyPrefix, normalizeId, parseMilestoneTaskId } from "./prefix-config.ts";
 
 const DEFAULT_TASK_PREFIX = "task";
 const NUMERIC_TASK_ID_PATTERN = /^(?:[a-zA-Z]+-)?[0-9]+(?:\.[0-9]+)*$/;
 const LEGACY_TASK_ID_PATTERN = /^[a-zA-Z]+-[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*$/;
+
+export function assertTaskMilestone(id: string, milestone: string | null | undefined) {
+	const scoped = parseMilestoneTaskId(id);
+	if (scoped && scoped.milestone !== milestone?.trim().toLowerCase()) {
+		throw new Error(`任务 ${scoped.id} 的里程碑必须为 ${scoped.milestone}，无法清除或更换里程碑。`);
+	}
+}
 
 export type TaskIdResolution =
 	| { status: "found"; task: Task }
@@ -16,6 +23,8 @@ export type TaskIdResolution =
  * An existing prefix is preserved when the caller does not provide one.
  */
 export function normalizeTaskId(taskId: string, prefix: string = DEFAULT_TASK_PREFIX): string {
+	const scoped = parseMilestoneTaskId(taskId);
+	if (scoped) return scoped.id;
 	const inferredPrefix = extractAnyPrefix(taskId);
 	const effectivePrefix = inferredPrefix && prefix === DEFAULT_TASK_PREFIX ? inferredPrefix : prefix;
 	return normalizeId(taskId, effectivePrefix);
@@ -37,6 +46,8 @@ function canonicalDecimalSegment(segment: string): string {
 /** Return the stable identity used to group task IDs without numeric coercion. */
 export function canonicalTaskId(taskId: string, prefix: string = DEFAULT_TASK_PREFIX): string {
 	const trimmed = taskId.trim();
+	const scoped = parseMilestoneTaskId(trimmed);
+	if (scoped) return scoped.id;
 	const inferredPrefix = extractAnyPrefix(trimmed);
 	const effectivePrefix = inferredPrefix ?? prefix;
 	const body = extractTaskBody(trimmed, effectivePrefix);
@@ -70,6 +81,9 @@ export function numericIdBodiesEqual(left: string, right: string): boolean {
  * Leading zeroes are cosmetic, including within dotted subtask IDs.
  */
 export function taskIdsEqual(left: string, right: string, prefix: string = DEFAULT_TASK_PREFIX): boolean {
+	const leftScope = parseMilestoneTaskId(left);
+	const rightScope = parseMilestoneTaskId(right);
+	if (leftScope || rightScope) return leftScope?.id === rightScope?.id;
 	const leftPrefix = extractAnyPrefix(left);
 	const rightPrefix = extractAnyPrefix(right);
 	const effectivePrefix = leftPrefix ?? rightPrefix ?? prefix;
@@ -85,7 +99,7 @@ export function taskIdsEqual(left: string, right: string, prefix: string = DEFAU
 }
 
 export function isNumericTaskId(value: string): boolean {
-	return NUMERIC_TASK_ID_PATTERN.test(value.trim());
+	return parseMilestoneTaskId(value) !== null || NUMERIC_TASK_ID_PATTERN.test(value.trim());
 }
 
 export function isValidTaskId(value: string): boolean {

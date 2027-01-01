@@ -423,7 +423,7 @@ const Settings: React.FC = () => {
 
 							<div>
 								<label htmlFor="zeroPaddedIds" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-									Zero-Padded IDs
+									草稿、文档与决策编号补零
 								</label>
 								<input
 									id="zeroPaddedIds"
@@ -435,13 +435,13 @@ const Settings: React.FC = () => {
 									className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg text-gray-900 dark:text-gray-100 bg-white dark:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-stone-500 dark:focus:ring-stone-400 transition-colors duration-200"
 								/>
 								<p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-									Number of digits for ID padding (0 = disabled, 3 = task-001, 4 = task-0001)
+									0 表示关闭，3 表示 doc-001，4 表示 doc-0001
 								</p>
 							</div>
 
 							<div>
 								<label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-									Task Prefix <span className="text-gray-400 dark:text-gray-500 font-normal">(read-only)</span>
+									历史任务编号前缀（只读）
 								</label>
 								<input
 									type="text"
@@ -450,7 +450,7 @@ const Settings: React.FC = () => {
 									className="w-full px-3 py-2 border border-gray-200 dark:border-gray-700 rounded-lg text-gray-500 dark:text-gray-400 bg-gray-100 dark:bg-gray-800 cursor-not-allowed"
 								/>
 								<p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-									Set during initialization. Cannot be changed to avoid breaking existing task IDs.
+									正式任务按里程碑编号，如 M0-001。
 								</p>
 							</div>
 						</div>

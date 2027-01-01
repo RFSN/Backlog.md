@@ -10,7 +10,13 @@ import { normalizeDocumentRelativePath } from "../utils/document-path.ts";
 import { normalizePriorityValue } from "../utils/priority-config.ts";
 import { matchesProjectFilter } from "../utils/project-config.ts";
 import { normalizeStatusSet, statusMatchesSet } from "../utils/status-filter.ts";
-import { canonicalTaskId, normalizeTaskId, normalizeTaskIdentity, taskIdsEqual } from "../utils/task-path.ts";
+import {
+	canonicalTaskId,
+	extractTaskIdFromFilename,
+	normalizeTaskId,
+	normalizeTaskIdentity,
+	taskIdsEqual,
+} from "../utils/task-path.ts";
 import { sortByTaskId } from "../utils/task-sorting.ts";
 import { matchesTaskTypeFilter } from "../utils/task-type-config.ts";
 import {
@@ -1087,15 +1093,13 @@ export class ContentStore {
 		// 任务按里程碑分子目录存放，递归监听；事件里的文件名带子目录，编号取文件名部分。
 		const watcher: FSWatcher = watch(tasksDir, { recursive: true }, (eventType, filename) => {
 			const file = this.normalizeFilename(filename);
-			if (!file || !/^[a-zA-Z]+-/.test(basename(file)) || !file.endsWith(".md")) {
+			const normalizedTaskId = file && extractTaskIdFromFilename(basename(file));
+			if (!file || !normalizedTaskId || !file.endsWith(".md")) {
 				void this.enqueueRoot(epoch, async () => this.refreshTasksFromDisk(undefined, epoch));
 				return;
 			}
 
 			void this.enqueueRoot(epoch, async () => {
-				const [taskId] = basename(file).split(" ");
-				if (!taskId) return;
-				const normalizedTaskId = normalizeTaskId(taskId);
 				const fullPath = join(tasksDir, file);
 				if (eventType === "rename") {
 					await this.reconcileRenamedItem({

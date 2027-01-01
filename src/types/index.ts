@@ -44,6 +44,7 @@ export interface TaskCommentInput {
 }
 
 export interface Task {
+	newlyReadyTaskIds?: string[];
 	id: string;
 	title: string;
 	status: TaskStatus;

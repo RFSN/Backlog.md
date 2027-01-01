@@ -84,6 +84,10 @@ export function getTaskReadiness(task: Task, graph: ReadinessGraph): TaskReadine
 		return notActionable;
 	}
 
+	return getDependencyReadiness(task, graph);
+}
+
+export function getDependencyReadiness(task: Pick<Task, "dependencies">, graph: ReadinessGraph): TaskReadiness {
 	const dependencies = task.dependencies ?? [];
 	if (dependencies.length === 0) {
 		return { isReady: true, isBlocked: false, blockingDependencies: [], missingDependencies: [] };

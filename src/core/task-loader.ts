@@ -12,7 +12,7 @@ import { ARCHIVED_TASK_DIRECTORIES, DEFAULT_DIRECTORIES } from "../constants/ind
 import type { GitBranchTip, GitOperations } from "../git/operations.ts";
 import { parseTask } from "../markdown/parser.ts";
 import type { BacklogConfig, Task } from "../types/index.ts";
-import { extractAnyPrefix } from "../utils/prefix-config.ts";
+import { extractAnyPrefix, parseMilestoneTaskId } from "../utils/prefix-config.ts";
 import {
 	canonicalTaskId,
 	extractTaskIdFromFilename,
@@ -51,6 +51,7 @@ export interface BranchTaskLoadResult {
 function extractConfiguredTaskId(filePath: string, prefix: string): string | null {
 	const filename = filePath.slice(filePath.lastIndexOf("/") + 1);
 	const taskId = extractTaskIdFromFilename(filename);
+	if (taskId && parseMilestoneTaskId(taskId)) return taskId;
 	const taskPrefix = taskId ? extractAnyPrefix(taskId) : null;
 	return taskPrefix?.toLowerCase() === prefix.toLowerCase() ? taskId : null;
 }

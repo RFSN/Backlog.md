@@ -55,8 +55,8 @@ describe("BacklogServer batch move endpoint", () => {
 			remoteOperations: false,
 		});
 
-		await core.createTask(makeTask({ id: "task-1", ordinal: 1000 }), false);
-		await core.createTask(makeTask({ id: "task-2", ordinal: 2000 }), false);
+		await core.filesystem.saveTask(makeTask({ id: "task-1", ordinal: 1000 }));
+		await core.filesystem.saveTask(makeTask({ id: "task-2", ordinal: 2000 }));
 
 		server = new BacklogServer(TEST_DIR);
 		await server.start(0, false);

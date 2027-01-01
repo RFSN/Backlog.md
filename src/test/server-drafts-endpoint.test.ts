@@ -94,80 +94,93 @@ describe("BacklogServer draft task endpoints", () => {
 	});
 
 	it("promotes a draft when the request sets a configured status", async () => {
+		const milestone = await core.filesystem.createMilestone("Release");
 		await core.createTaskFromInput({ title: "Promote me", status: "Draft" });
 
-		const response = await put("/api/tasks/DRAFT-1", { title: "Promote me", status: "To Do" });
+		const response = await put("/api/tasks/DRAFT-1", {
+			title: "Promote me",
+			status: "To Do",
+			milestone: milestone.id,
+			dependencies: [],
+		});
 		expect(response.status).toBe(200);
 		const promoted = (await response.json()) as Task;
-		expect(promoted.id).toBe("TASK-1");
+		expect(promoted.id).toBe("M0-001");
+		expect(promoted.milestone).toBe(milestone.id);
+		expect(promoted.dependencies).toEqual([]);
 		expect(promoted.status).toBe("To Do");
 
 		expect(await core.filesystem.loadDraft("DRAFT-1")).toBeNull();
-		expect((await request("/api/tasks/TASK-1")).status).toBe(200);
+		expect((await request("/api/tasks/M0-001")).status).toBe(200);
 	});
 
 	it("reports 409 when promotion contends with a held draft lock", async () => {
-		await core.createTaskFromInput({ title: "Contended promotion", status: "Draft" });
+		const milestone = await core.filesystem.createMilestone("Release");
+		await core.createTaskFromInput({ title: "Contended promotion", status: "Draft", milestone: milestone.id });
 		const reference = await core.filesystem.resolveDraftReference("DRAFT-1");
 		if (!reference) throw new Error("expected draft reference");
 
-		let release: () => void = () => {};
-		try {
-			const held = new Promise<void>((resolveHeld) => {
-				void core.filesystem.withDraftLock(reference, async () => {
-					resolveHeld();
-					await new Promise<void>((resolveRelease) => {
-						release = resolveRelease;
-					});
-				});
+		const promote = () =>
+			request("/api/drafts/DRAFT-1/promote", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ dependencies: [] }),
 			});
-			await held;
-
-			const response = await request("/api/drafts/DRAFT-1/promote", { method: "POST" });
+		await core.filesystem.withDraftLock(reference, async () => {
+			const response = await promote();
 			expect(response.status).toBe(409);
 			const body = (await response.json()) as { error: string };
 			expect(body.error).toContain("being modified by another process");
 			expect((await core.filesystem.loadDraft("DRAFT-1"))?.title).toBe("Contended promotion");
-		} finally {
-			release();
-		}
+		});
+		const retried = await promote();
+		expect(retried.status).toBe(200);
+		expect(await retried.json()).toMatchObject({ success: true });
+		expect(await core.filesystem.loadTask("M0-001")).toMatchObject({
+			milestone: milestone.id,
+			dependencies: [],
+			status: "To Do",
+		});
+		expect(await core.filesystem.loadDraft("DRAFT-1")).toBeNull();
 	});
 
 	it("reports 409 when a status-promotion edit contends with a held draft lock", async () => {
-		await core.createTaskFromInput({ title: "Contended status promotion", status: "Draft" });
+		const milestone = await core.filesystem.createMilestone("Release");
+		await core.createTaskFromInput({ title: "Contended status promotion", status: "Draft", milestone: milestone.id });
 		const reference = await core.filesystem.resolveDraftReference("DRAFT-1");
 		if (!reference) throw new Error("expected draft reference");
 
-		let release: () => void = () => {};
-		try {
-			const held = new Promise<void>((resolveHeld) => {
-				void core.filesystem.withDraftLock(reference, async () => {
-					resolveHeld();
-					await new Promise<void>((resolveRelease) => {
-						release = resolveRelease;
-					});
-				});
-			});
-			await held;
-
-			const response = await put("/api/tasks/DRAFT-1", { status: "To Do" });
+		const promote = () => put("/api/tasks/DRAFT-1", { status: "To Do", dependencies: [] });
+		await core.filesystem.withDraftLock(reference, async () => {
+			const response = await promote();
 			expect(response.status).toBe(409);
 			const body = (await response.json()) as { error: string };
 			expect(body.error).toContain("being modified by another process");
 
 			expect((await core.filesystem.loadDraft("DRAFT-1"))?.status).toBe("Draft");
-			expect((await request("/api/tasks/TASK-1")).status).toBe(404);
-
-			release();
-			const retried = await put("/api/tasks/DRAFT-1", { status: "To Do" });
-			expect(retried.status).toBe(200);
-		} finally {
-			release();
-		}
+			expect((await request("/api/tasks/M0-001")).status).toBe(404);
+		});
+		const retried = await promote();
+		expect(retried.status).toBe(200);
+		expect(await retried.json()).toMatchObject({
+			id: "M0-001",
+			milestone: milestone.id,
+			dependencies: [],
+			status: "To Do",
+		});
+		expect(await core.filesystem.loadDraft("DRAFT-1")).toBeNull();
 	});
 
 	it("keeps a prefix-less id pointing at the task with that number", async () => {
-		await core.createTaskFromInput({ title: "Real task one", status: "To Do" });
+		await core.filesystem.saveTask({
+			id: "TASK-1",
+			title: "Real task one",
+			status: "To Do",
+			createdDate: "2026-08-24 10:00",
+			assignee: [],
+			labels: [],
+			dependencies: [],
+		});
 		await core.createTaskFromInput({ title: "Only draft", status: "Draft" });
 
 		const read = await request("/api/tasks/1");
@@ -212,7 +225,11 @@ describe("BacklogServer draft task endpoints", () => {
 		expect(await Bun.file(twinPath).text()).toContain("Alpha two");
 
 		// The promote endpoint surfaces the same conflict instead of moving either file.
-		const promote = await request("/api/drafts/DRAFT-001/promote", { method: "POST" });
+		const promote = await request("/api/drafts/DRAFT-001/promote", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ dependencies: [] }),
+		});
 		expect(promote.status).toBe(409);
 		expect(((await promote.json()) as { error: string }).error).toContain("is ambiguous");
 		expect(await Bun.file(join(draftsDir, "draft-1 - Alpha-one.md")).exists()).toBe(true);

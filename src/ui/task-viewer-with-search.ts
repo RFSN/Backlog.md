@@ -1332,13 +1332,17 @@ export async function viewTaskEnhanced(
 			}
 
 			applyFilters();
+			if (result.task?.newlyReadyTaskIds?.length) {
+				showTransientHelp(`新增就绪待办：${result.task.newlyReadyTaskIds.join(", ")}`);
+				return;
+			}
 			if (result.changed) {
 				showTransientHelp(` {green-fg}Task ${result.task?.id ?? selectedTask.id} marked modified.{/}`);
 				return;
 			}
 			showTransientHelp(` {gray-fg}No changes detected for ${result.task?.id ?? selectedTask.id}.{/}`);
-		} catch (_error) {
-			showTransientHelp(" {red-fg}Failed to open editor.{/}");
+		} catch (error) {
+			showTransientHelp(String(error));
 		}
 	};
 

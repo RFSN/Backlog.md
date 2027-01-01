@@ -796,6 +796,7 @@ export const TaskDetailsModal: React.FC<Props> = ({
 
   const handleSave = async () => {
     if (demoting) return;
+    if (isCreateMode && status.toLowerCase() !== "draft" && !dependencies.length && !window.confirm("确认无硬前置任务？")) return;
     setSaving(true);
     setError(null);
 
@@ -822,7 +823,7 @@ export const TaskDetailsModal: React.FC<Props> = ({
         ...(isCreateMode && assignee.length === 0 && createModeAssignee.length === 0 ? {} : { assignee }),
         labels,
         priority: priority === "" ? undefined : priority,
-        dependencies,
+        ...(isCreateMode || (isOpenDraft && status !== "Draft") || !areJsonEqual(dependencies, task?.dependencies) ? { dependencies } : {}),
         milestone: milestone.trim().length > 0 ? milestone.trim() : undefined,
         dueDate: dueDate.trim().length > 0 ? dueDate.trim() : isCreateMode ? undefined : null,
       };
@@ -928,6 +929,8 @@ export const TaskDetailsModal: React.FC<Props> = ({
         await apiClient.updateTask(task.id, updates);
         if (onSaved) await onSaved();
       } catch (err) {
+        if (updates.status !== undefined) setStatus(task.status);
+        if (updates.dependencies !== undefined) setDependencies(task.dependencies);
         console.error("Failed to update task metadata", err);
         setError(err instanceof Error ? err.message : String(err));
       }
